@@ -30,7 +30,6 @@
 *.tmp
 *.nc.json
 *.zip.json
-.glorys_tmp/
 
 # ---------- 压缩包 ----------
 *.zip

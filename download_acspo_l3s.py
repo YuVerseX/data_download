@@ -15,10 +15,11 @@ DEFAULT_TOKEN = Path.home() / ".edl_token"
 DEFAULT_VARS = ("sea_surface_temperature", "sses_bias", "sses_standard_deviation", "quality_level", "l2p_flags")
 _H5_LOCK, _SESS_LOCK, _LOCAL = threading.Lock(), threading.Lock(), threading.local()
 _SESSIONS: list[requests.Session] = []
+_SECRET_RE = re.compile(r"(?i)((?:token|apikey|api_key|key|password|secret|signature|authorization)\s*[=:]\s*(?:bearer\s+|basic\s+)?|bearer\s+|basic\s+)[^\s&'\";]+")
 
 
 def mask(err: object) -> str:
-    return re.sub(r"(?i)(Bearer\s+|Authorization['\"]?\s*[:=]\s*['\"]?\S+\s*)\S+", r"\1***", str(err))
+    return _SECRET_RE.sub(r"\1***", str(err))
 
 
 def get_session(token: str) -> requests.Session:
@@ -33,8 +34,10 @@ def get_session(token: str) -> requests.Session:
 
 def validate_bbox(b: list[float]) -> tuple[float, float, float, float]:
     w, e, s, n = b
-    if not all(math.isfinite(v) for v in b) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
-        raise ValueError("bbox 须为 W E S N，满足 -180<=W<E<=360 且 -90<=S<N<=90")
+    if not all(math.isfinite(v) for v in b) or not (-180 <= w < e <= 360 and (e - w) <= 360 and -90 <= s < n <= 90):
+        raise ValueError("bbox 须为 W E S N，满足 -180<=W<E<=360、E-W<=360 且 -90<=S<N<=90")
+    if e > 180:
+        raise ValueError("ACSPO OPeNDAP 经度轴为 [-180, 180]，单段切片不支持 E > 180")
     return w, e, s, n
 
 
@@ -60,8 +63,10 @@ def resolve_ranges(years_str: str | None, start_date: str | None, end_date: str 
 
 
 def load_token(explicit: Path | None) -> str:
-    if explicit is not None and not explicit.is_file():
-        raise RuntimeError(f"指定的 token 文件不存在：{explicit}")
+    if explicit is not None:
+        explicit = explicit.expanduser()
+        if not explicit.is_file():
+            raise RuntimeError(f"指定的 token 文件不存在：{explicit}")
     env = "" if explicit else os.environ.get("EARTHDATA_TOKEN", "").strip()
     path = explicit or DEFAULT_TOKEN
     token = env or (path.read_text(encoding="utf-8").strip() if path.is_file() else "")
@@ -140,20 +145,21 @@ def resolve_grid_window(sess: requests.Session, title: str, bbox: tuple[float, f
     return int(li.min()), int(li.max()), int(lj.min()), int(lj.max())
 
 
-def verify_nc4(path: Path, variables: tuple[str, ...]) -> bool:
+def verify_nc4(path: Path, variables: tuple[str, ...], win: tuple[int, int, int, int]) -> bool:
     import h5py
+    i0, i1, j0, j1 = win
     with _H5_LOCK:
         try:
             with h5py.File(path, "r") as f:
-                return all(v in f and f[v].shape and all(d > 0 for d in f[v].shape) for v in (*variables, "lat", "lon", "time"))
+                return all(v in f and f[v].shape and all(d > 0 for d in f[v].shape) for v in (*variables, "lat", "lon", "time")) and f["lat"].shape == (i1 - i0 + 1,) and f["lon"].shape == (j1 - j0 + 1,)
         except OSError:
             return False
 
 
-def download_one(title: str, target: Path, ce: str, variables: tuple[str, ...], token: str, overwrite: bool, retries: int, timeout: int, stop: threading.Event) -> tuple[str, int]:
+def download_one(title: str, target: Path, ce: str, variables: tuple[str, ...], win: tuple[int, int, int, int], token: str, overwrite: bool, retries: int, timeout: int, stop: threading.Event) -> tuple[str, int]:
     if stop.is_set():
         return "aborted", 0
-    if not overwrite and target.exists() and verify_nc4(target, variables):
+    if not overwrite and target.exists() and verify_nc4(target, variables, win):
         return "skipped", 0
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.part")
@@ -176,7 +182,7 @@ def download_one(title: str, target: Path, ce: str, variables: tuple[str, ...], 
                             return "aborted", 0
                         if chunk:
                             f.write(chunk)
-            if verify_nc4(partial, variables):
+            if verify_nc4(partial, variables, win):
                 size = partial.stat().st_size
                 partial.replace(target)
                 return "done", size
@@ -188,7 +194,7 @@ def download_one(title: str, target: Path, ce: str, variables: tuple[str, ...], 
         finally:
             partial.unlink(missing_ok=True)
         if i < retries and not stop.is_set():
-            time.sleep(min(30, 2 ** i) + random.uniform(0, 1))
+            stop.wait(min(30, 2 ** i) + random.uniform(0, 1))
     raise RuntimeError(last_err)
 
 
@@ -209,13 +215,15 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         bbox, ranges = validate_bbox(args.bbox), resolve_ranges(args.years, args.start_date, args.end_date)
-        variables = tuple(v.strip() for item in args.variables for v in item.split(",") if v.strip())
+        variables = tuple(dict.fromkeys(v.strip() for item in args.variables for v in item.split(",") if v.strip()))
         if not variables or args.retries < 1 or args.timeout < 1:
             raise ValueError("变量不能为空，--retries 和 --timeout 须 >= 1")
+        if not 1 <= args.jobs <= 8:
+            raise ValueError("--jobs 须在 1-8 之间")
     except ValueError as exc:
-        print(f"参数错误：{exc}", file=sys.stderr)
-        return 1
+        p.error(str(exc))
 
+    output = args.output.expanduser().resolve()
     granules: list[tuple[str, str]] = []
     try:
         with requests.Session() as cmr:
@@ -232,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         print("未找到匹配的 granule。", file=sys.stderr)
         return 1
     if args.dry_run:
-        print(f"DRY-RUN 合计：{len(granules)} 天 | bbox={list(bbox)} | 输出目录={args.output}")
+        print(f"DRY-RUN 合计：{len(granules)} 天 | bbox={list(bbox)} | 输出目录={output}")
         return 0
     for pkg in ("numpy", "h5py"):
         if importlib.util.find_spec(pkg) is None:
@@ -249,14 +257,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"初始化失败：{mask(exc)}", file=sys.stderr)
         return 1
 
+    win = (i0, i1, j0, j1)
     box = f"[{i0}:1:{i1}][{j0}:1:{j1}]"
     ce = ";".join([*(f"/{v}[0:1:0]{box}" for v in variables), f"/lat[{i0}:1:{i1}]", f"/lon[{j0}:1:{j1}]", "/time[0:1:0]"])
     print(f"OPeNDAP 窗口：lat[{i0}:{i1}], lon[{j0}:{j1}]")
 
     stop, counts, total_bytes, aborted, auth_err = threading.Event(), {"done": 0, "skipped": 0, "failed": 0, "aborted": 0}, 0, False, None
-    ex = futures.ThreadPoolExecutor(max_workers=max(1, min(8, args.jobs)))
+    ex = futures.ThreadPoolExecutor(max_workers=args.jobs)
+    fmap: dict[futures.Future[tuple[str, int]], str] = {}
     try:
-        fmap = {ex.submit(download_one, t, args.output / d[:4] / f"ACSPO_L3S_{d}.nc4", ce, variables, token, args.overwrite, args.retries, args.timeout, stop): d for d, t in granules}
+        fmap = {ex.submit(download_one, t, output / d[:4] / f"ACSPO_L3S_{d}.nc4", ce, variables, win, token, args.overwrite, args.retries, args.timeout, stop): d for d, t in granules}
         for fut in tqdm(futures.as_completed(fmap), total=len(fmap), unit="day", disable=None):
             try:
                 st, nb = fut.result()
@@ -276,11 +286,22 @@ def main(argv: list[str] | None = None) -> int:
         print("\n已中断，重跑可续传。", file=sys.stderr)
         return 130
     finally:
-        ex.shutdown(wait=not aborted, cancel_futures=aborted)
-        with _SESS_LOCK:
-            for s in _SESSIONS:
-                s.close()
-            _SESSIONS.clear()
+        still: set[futures.Future[tuple[str, int]]] = set()
+        if aborted:
+            stop.set()
+            for fut in fmap:
+                fut.cancel()
+            running = [fut for fut in fmap if not fut.done()]
+            if running:
+                _, still = futures.wait(running, timeout=5.0)
+            ex.shutdown(wait=not still, cancel_futures=True)
+        else:
+            ex.shutdown(wait=True)
+        if not still:
+            with _SESS_LOCK:
+                for s in _SESSIONS:
+                    s.close()
+                _SESSIONS.clear()
     print(f"完成：{counts}，共下载 {total_bytes / 1e6:.1f} MB")
     return 1 if (auth_err or counts["failed"]) else 0
 

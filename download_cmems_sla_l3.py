@@ -39,7 +39,7 @@ def crop_nc_to_df(path: Path, mission: str, bbox: tuple[float, float, float, flo
 
     west, east, south, north = bbox
     with xr.open_dataset(path) as ds:
-        if not {"latitude", "longitude", "time"}.issubset(ds):
+        if not {"latitude", "longitude", "time"}.issubset(ds.variables):
             return None
         lat = ds["latitude"].values
         lon64 = ds["longitude"].values.astype(np.float64, copy=False)
@@ -64,9 +64,8 @@ def crop_nc_to_df(path: Path, mission: str, bbox: tuple[float, float, float, flo
 
 
 def verify_parquet(path: Path) -> bool:
-    import pandas as pd
-
     try:
+        import pandas as pd
         df = pd.read_parquet(path, columns=["time", "latitude", "longitude"])
         return len(df) > 0 and {"time", "latitude", "longitude"}.issubset(df.columns)
     except Exception:
@@ -90,11 +89,12 @@ def process_mission_year(
     output_dir: Path, dataset_version: str | None, dry_run: bool, overwrite: bool,
 ) -> tuple[str, int]:
     target = output_dir / f"SLA_L3_{mission}_{year}.parquet"
-    if not dry_run and target.exists() and target.stat().st_size > 0 and not overwrite:
+    if target.exists() and target.stat().st_size > 0 and not overwrite:
         if verify_parquet(target):
             LOG.info("跳过 %s（已校验）", target.name)
             return "skipped", 0
-        LOG.warning("已有文件损坏或为空，重下：%s", target.name)
+        if not dry_run:
+            LOG.warning("已有文件损坏或为空，重下：%s", target.name)
 
     kwargs: dict[str, object] = {"dataset_id": DATASET_TEMPLATE.format(mission=mission), "filter": f"*/{year}/*", "disable_progress_bar": True}
     if dataset_version:
@@ -158,12 +158,13 @@ def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     w, e, s, n = args.bbox
-    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
-        p.error("bbox 要求 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and (e - w) <= 360 and -90 <= s < n <= 90):
+        p.error("bbox 要求 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
     if args.retries < 1:
         p.error("--retries 必须 >= 1")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    tasks = [(m, y) for y in args.years for m in args.missions]
+    missions = list(dict.fromkeys(args.missions))
+    tasks = [(m, y) for y in args.years for m in missions]
     output = args.output.expanduser().resolve()
     print(f"产品: {PRODUCT_ID} | 区域: {w} {e} {s} {n} | 任务: {len(tasks)} ({'预检查' if args.dry_run else output})")
     counts = {"done": 0, "skipped": 0, "empty": 0, "planned": 0, "failed": 0}
@@ -176,24 +177,28 @@ def main(argv: list[str] | None = None) -> int:
         if not (args.no_progress or args.dry_run or not sys.stderr.isatty()):
             from tqdm import tqdm
             bar = tqdm(tasks, unit="task")
-        for mission, year in (bar if bar is not None else tasks):
+        try:
+            for mission, year in (bar if bar is not None else tasks):
+                if bar is not None:
+                    bar.set_postfix_str(f"{mission} {year}")
+                ok = False
+                for attempt in range(1, args.retries + 1):
+                    try:
+                        status, _ = process_mission_year(cm, mission, year, (w, e, s, n), output, args.dataset_version, args.dry_run, args.overwrite)
+                        counts[status] += 1
+                        ok = True
+                        break
+                    except Exception as exc:
+                        LOG.error("失败 %s %d（第 %d/%d 次）: %s", mission, year, attempt, args.retries, mask_error(exc))
+                        if attempt < args.retries:
+                            time.sleep(min(2 ** attempt, 30))
+                if not ok:
+                    counts["failed"] += 1
+                    if args.stop_on_error:
+                        break
+        finally:
             if bar is not None:
-                bar.set_postfix_str(f"{mission} {year}")
-            ok = False
-            for attempt in range(1, args.retries + 1):
-                try:
-                    status, _ = process_mission_year(cm, mission, year, (w, e, s, n), output, args.dataset_version, args.dry_run, args.overwrite)
-                    counts[status] += 1
-                    ok = True
-                    break
-                except Exception as exc:
-                    LOG.error("失败 %s %d（第 %d/%d 次）: %s", mission, year, attempt, args.retries, mask_error(exc))
-                    if attempt < args.retries:
-                        time.sleep(min(2 ** attempt, 30))
-            if not ok:
-                counts["failed"] += 1
-                if args.stop_on_error:
-                    return 1
+                bar.close()
     except KeyboardInterrupt:
         print("\n已中断。已完成的 Parquet 文件已保留，重跑将自动跳过。", file=sys.stderr)
         return 130

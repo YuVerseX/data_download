@@ -21,7 +21,7 @@ python download_argo.py --bbox 100 180 0 60 --years 2015-2023 --mode D -j 8 -o d
 - `--years`：如 `2020`、`2010-2020`、`2010,2013-2015`，省略表示全部年份；`--mode` 可选 `all`（默认）、`D`（延时质控）、`R`（实时）。
 - `-j/--jobs`：并发下载线程数（1–16，默认 4），每线程复用 HTTP Keep-Alive 连接并以有界队列提交任务。
 - 输出目录默认 `data/argo`，保存索引缓存 `ar_index_global_prof.txt.gz`（7 天内复用，`--refresh-index` 强制更新）、筛选表 `index_selected.csv` 及 `dac/<中心>/<浮标>/profiles/*.nc`。
-- 校验与恢复：下载写 `.part` 并校验非空与 NetCDF/HDF5 魔数后原子改名；重跑跳过已有有效文件，`--overwrite` 强制重下；失败条目写入 `failed.txt` 并返回退出码 `1`。
+- 校验与恢复：下载写 `.part` 并校验 `Content-Length`、索引 gzip 完整性或剖面 NetCDF/HDF5 魔数后原子改名；重跑跳过已有有效文件，`--overwrite` 强制重下；失败条目写入 `failed.txt` 并返回退出码 `1`（参数错误返回 `2`，中断返回 `130`）。
 
 ## 数据说明与替代方案
 

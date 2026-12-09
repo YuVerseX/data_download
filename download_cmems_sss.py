@@ -44,8 +44,20 @@ def split_years(start: date, end: date) -> list[tuple[date, date]]:
 
 
 def is_coverage_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return False
     blob = f"{type(exc).__name__} {exc}".lower()
-    return any(k in blob for k in ("bounds", "out of", "outside", "exceed", "no data", "not found", "empty", "返回状态 003"))
+    if any(k in blob for k in (
+        "connection", "timeout", "timed out", "name resolution", "getaddrinfo",
+        "dns", "unreachable", "proxy", "ssl", "unauthorized", "forbidden",
+        "invalidusername", "password", "401", "403", "500", "502", "503", "504",
+    )):
+        return False
+    return any(k in blob for k in (
+        "coordinatesoutofdatasetbounds", "out of bounds", "outside",
+        "exceed", "返回状态 003", "no data available", "subset is empty",
+        "dataset does not cover", "time range", "temporal",
+    ))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,6 +102,8 @@ def fetch_source(cm, args, output: Path, start: date, end: date, source: str, pr
                 if not temp.exists() or temp.stat().st_size == 0:
                     raise RuntimeError(f"临时文件缺失或为空: {temp.name}")
                 temp.replace(target)
+                other_src = "nrt" if source == "my" else "my"
+                (output / f"CMEMS_SSS_SSD_{other_src}_{args.frequency}_{start}_{end}.nc").unlink(missing_ok=True)
                 print(f"{prefix} [{source.upper()}]: 完成 {target.name} ({target.stat().st_size / 1048576:.2f} MiB)", flush=True)
             return "ok"
         except Exception as exc:
@@ -149,8 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.dataset_version and args.source == "auto":
         p.error("--dataset-version 请配合 --source my 或 --source nrt 使用")
     w, e, s, n = args.bbox
-    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
-        p.error("bbox 要求 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and (e - w) <= 360 and -90 <= s < n <= 90):
+        p.error("bbox 要求 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
     if args.retries < 1:
         p.error("--retries 必须 >= 1")
     try:

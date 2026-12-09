@@ -23,6 +23,15 @@ HOURLY_ALIASES = {
     "ewss": "eastward_turbulent_surface_stress", "nsss": "northward_turbulent_surface_stress",
     "e": "evaporation", "tp": "total_precipitation",
 }
+DAILY_ALIASES = {
+    "u10": "10m_u_component_of_wind", "v10": "10m_v_component_of_wind",
+    "t2m": "2m_temperature", "d2m": "2m_dewpoint_temperature",
+    "msl": "mean_sea_level_pressure",
+    "tp": "mean_total_precipitation_rate", "e": "mean_evaporation_rate",
+    "sshf": "mean_surface_sensible_heat_flux", "slhf": "mean_surface_latent_heat_flux",
+    "ssr": "mean_surface_net_short_wave_radiation_flux", "str": "mean_surface_net_long_wave_radiation_flux",
+    "siconc": "sea_ice_cover",
+}
 HOURLY_DEFAULT_VARS = ("u10", "v10", "msl", "sshf", "slhf", "ssr", "str")
 DAILY_DEFAULT_VARS = (
     "10m_u_component_of_wind", "10m_v_component_of_wind", "2m_temperature", "2m_dewpoint_temperature",
@@ -31,11 +40,11 @@ DAILY_DEFAULT_VARS = (
     "mean_surface_net_short_wave_radiation_flux", "mean_surface_net_long_wave_radiation_flux", "sea_ice_cover",
 )
 FATAL_HTTP = frozenset({400, 401, 403, 404, 422})
-SECRET_RE = re.compile(r"(?i)(key|token|apikey|authorization)\s*[:=]\s*\S+")
+SECRET_RE = re.compile(r"(?i)((?:token|apikey|api_key|key|password|secret|signature|authorization)\s*[=:]\s*(?:bearer\s+|basic\s+)?|bearer\s+|basic\s+)[^\s&'\";]+")
 
 
 def sanitize(text: str) -> str:
-    return SECRET_RE.sub(r"\1=***", text)
+    return SECRET_RE.sub(r"\1***", text)
 
 
 def parse_years(text: str) -> list[int]:
@@ -62,18 +71,24 @@ def month_chunks(periods: list[tuple[date, date]]) -> list[tuple[date, date]]:
 
 
 def is_valid_nc(path: Path) -> bool:
-    if not path.is_file() or path.stat().st_size <= 4:
+    try:
+        if not path.is_file() or path.stat().st_size <= 4:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        return head[:3] == b"CDF" or head == b"\x89HDF"
+    except OSError:
         return False
-    with path.open("rb") as fh:
-        head = fh.read(4)
-    return head[:3] == b"CDF" or head == b"\x89HDF"
 
 
 def is_valid_zip(path: Path) -> bool:
-    if not path.is_file() or path.stat().st_size == 0 or not zipfile.is_zipfile(path):
+    try:
+        if not path.is_file() or path.stat().st_size == 0 or not zipfile.is_zipfile(path):
+            return False
+        with zipfile.ZipFile(path) as zf:
+            return any(i.filename.lower().endswith(".nc") for i in zf.infolist())
+    except (zipfile.BadZipFile, OSError):
         return False
-    with zipfile.ZipFile(path) as zf:
-        return any(i.filename.lower().endswith(".nc") for i in zf.infolist())
 
 
 def build_request(args: argparse.Namespace, variables: list[str], first: date, last: date) -> dict:
@@ -104,16 +119,19 @@ def finalize_payload(part: Path, nc_target: Path, zip_target: Path) -> Path:
                     if not is_valid_nc(tmp):
                         raise RuntimeError("解包后的 NetCDF 文件头无效或为空")
                     tmp.replace(nc_target)
+                    zip_target.unlink(missing_ok=True)
                     return nc_target
                 finally:
                     tmp.unlink(missing_ok=True)
             names = ", ".join(i.filename for i in entries)
         part.replace(zip_target)
+        nc_target.unlink(missing_ok=True)
         print(f"  [ZIP] CDS 返回多个 NetCDF（{names}），保存为 {zip_target.name}")
         return zip_target
     if not is_valid_nc(part):
         raise RuntimeError("下载的 NetCDF 文件头无效或为空")
     part.replace(nc_target)
+    zip_target.unlink(missing_ok=True)
     return nc_target
 
 
@@ -156,33 +174,37 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--end-date", type=date.fromisoformat, help="结束日期 YYYY-MM-DD（含）")
     p.add_argument("--bbox", nargs=4, type=float, default=list(DEFAULT_BBOX), metavar=("W", "E", "S", "N"),
                    help="经纬度范围 W E S N（默认 100 180 0 60）")
-    p.add_argument("-v", "--variables", nargs="+", help="变量列表（支持 u10/v10/msl/sshf/slhf/ssr/str/ewss/nsss/e/tp 或完整名）")
+    p.add_argument("-v", "--variables", nargs="+", help="变量列表（支持按模式映射短名 u10/v10/msl/sshf/slhf/ssr/str/tp/e 等或完整 CDS 名）")
     p.add_argument("--time-zone", default="utc+00:00", help="daily 模式日界线（默认 utc+00:00）")
     p.add_argument("--frequency", choices=("1_hourly", "3_hourly", "6_hourly"), default="1_hourly", help="daily 采样频率")
-    p.add_argument("-o", "--output", type=Path, default=Path("data/era5"), help="输出目录（默认 data/era5）")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/era5"), help="输出目录（默认 data/era5）")
     p.add_argument("--timeout", type=float, default=120.0, help="HTTP 超时秒数（默认 120）")
     p.add_argument("--retries", type=int, default=3, help="单月最大重试次数（默认 3）")
     p.add_argument("--overwrite", action="store_true", help="覆盖已存在的有效文件")
     p.add_argument("-n", "--dry-run", action="store_true", help="仅打印计划，不创建目录或提交任务")
     args = p.parse_args(argv)
-    try:
-        w, e, s, n = args.bbox
-        if not (-180.0 <= w < e <= 360.0 and -90.0 <= s < n <= 90.0):
-            raise ValueError("bbox 须满足 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
-        args.bbox = (w, e, s, n)
-        if args.retries < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
-            raise ValueError("--retries 与 --timeout 须为正数")
-        if args.start_date or args.end_date:
-            if args.years or not (args.start_date and args.end_date) or args.start_date > args.end_date:
-                raise ValueError("请成对指定合法的 --start-date 与 --end-date，或改用位置参数年份")
-            periods = [(args.start_date, args.end_date)]
-        elif args.years:
-            periods = [(date(y, 1, 1), date(y, 12, 31)) for y in args.years]
-        else:
-            raise ValueError("请指定年份或 --start-date / --end-date")
+    w, e, s, n = args.bbox
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180.0 <= w < e <= 360.0 and (e - w) <= 360.0 and -90.0 <= s < n <= 90.0):
+        p.error("bbox 须满足 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
+    args.bbox = (w, e, s, n)
+    if args.retries < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("--retries 与 --timeout 须为正数")
+    if args.start_date or args.end_date:
+        if args.years or not (args.start_date and args.end_date) or args.start_date > args.end_date:
+            p.error("请成对指定合法的 --start-date 与 --end-date，或改用位置参数年份")
+        if args.start_date < date(1940, 1, 1):
+            p.error("起始日期不能早于 1940-01-01")
+        periods = [(args.start_date, args.end_date)]
+    elif args.years:
+        periods = [(date(y, 1, 1), date(y, 12, 31)) for y in args.years]
+    else:
+        p.error("请指定年份或 --start-date / --end-date")
 
+    args.output = args.output.expanduser().resolve()
+    try:
+        aliases = HOURLY_ALIASES if args.mode == "hourly" else DAILY_ALIASES
         raw_vars = args.variables or (HOURLY_DEFAULT_VARS if args.mode == "hourly" else DAILY_DEFAULT_VARS)
-        variables = list(dict.fromkeys(HOURLY_ALIASES.get(v, v) for v in raw_vars))
+        variables = list(dict.fromkeys(aliases.get(v, v) for v in raw_vars))
         dataset, chunks = DATASETS[args.mode], month_chunks(periods)
         if chunks[-1][1] > date.today() - timedelta(days=95):
             print("提示：请求包含近 3 个月内日期，CDS 可能返回初步 ERA5T 数据。", file=sys.stderr)

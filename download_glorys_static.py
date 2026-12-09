@@ -29,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--retries", type=int, default=3, help="单文件最大尝试次数，默认 3")
     p.add_argument("-n", "--dry-run", action="store_true", help="仅联网查询估算，不下载、不建目录")
     p.add_argument("--overwrite", action="store_true", help="覆盖已有非空文件")
+    p.add_argument("--stop-on-error", action="store_true", help="任一文件失败即停止")
     p.add_argument("--no-progress", action="store_true", help="关闭进度条")
     return p
 
@@ -42,12 +43,13 @@ def run(args) -> int:
     print(f"数据集: {DATASET_ID} | 区域: {w} {e} {s} {n} | 输出: {output}", flush=True)
     if not args.dry_run:
         output.mkdir(parents=True, exist_ok=True)
-    failed = 0
+    done = skipped = failed = 0
     hide_bar = args.no_progress or not sys.stderr.isatty()
     for part, variables in PARTS.items():
         target = output / f"GLORYS12V1_static_{part}.nc"
         if target.exists() and target.stat().st_size > 0 and not args.overwrite:
             print(f"[{part}] 已存在，跳过 ({target.name})", flush=True)
+            skipped += 1
             continue
         req = dict(dataset_id=DATASET_ID, dataset_version=args.dataset_version, dataset_part=part,
                    variables=list(variables), minimum_longitude=w, maximum_longitude=e,
@@ -80,7 +82,11 @@ def run(args) -> int:
             finally:
                 if not args.dry_run and temp.exists():
                     temp.unlink(missing_ok=True)
+        done += int(ok)
         failed += int(not ok)
+        if not ok and args.stop_on_error:
+            break
+    print(f"汇总: {'计划' if args.dry_run else '完成'} {done} | 跳过 {skipped} | 失败 {failed}")
     return 1 if failed else 0
 
 
@@ -88,8 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     w, e, s, n = args.bbox
-    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
-        p.error("bbox 要求 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and (e - w) <= 360 and -90 <= s < n <= 90):
+        p.error("bbox 要求 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
     if args.retries < 1:
         p.error("--retries 必须 >= 1")
     try:

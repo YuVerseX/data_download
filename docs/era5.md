@@ -17,8 +17,8 @@ python download_era5.py --mode daily 2020-2024 -o data/era5_daily
 
 ## 模式与默认变量
 
-- `--mode hourly`（`reanalysis-era5-single-levels`）：默认 `u10 v10 msl sshf slhf ssr str`；`-v` 还支持短名 `ewss nsss e tp` 或任意完整 CDS 变量名。
-- `--mode daily`（`derived-era5-single-levels-daily-statistics`）：支持 `--time-zone`（如 `utc+08:00`）与 `--frequency`（`1_hourly`/`3_hourly`/`6_hourly`），默认下载 12 个大气强迫变量：
+- `--mode hourly`（`reanalysis-era5-single-levels`）：默认 `u10 v10 msl sshf slhf ssr str`；`-v` 支持短名 `u10 v10 msl sshf slhf ssr str ewss nsss e tp` 或任意完整 CDS 变量名。
+- `--mode daily`（`derived-era5-single-levels-daily-statistics`）：支持 `--time-zone`（如 `utc+08:00`）与 `--frequency`（`1_hourly`/`3_hourly`/`6_hourly`），`-v` 支持按日均通量率映射短名（如 `sshf`/`slhf`/`ssr`/`str`/`tp`/`e`/`t2m`/`d2m`/`siconc`）或完整 CDS 变量名，默认下载 12 个大气强迫变量：
 
 | CDS 变量名 | 含义 | 单位 |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ python download_era5.py --mode daily 2020-2024 -o data/era5_daily
 
 ## 输出、符号与参考
 
-- 默认区域 `--bbox 100 180 0 60`（顺序 `W E S N`），默认输出 `data/era5`，按月保存为 `era5_<mode>_<起>_<止>.nc`；若 CDS 因混选瞬时量与累计量返回包含多个 `.nc` 的 ZIP，则原样保存为 `.zip`（单文件 ZIP 会自动解包为 `.nc`）。重跑自动校验文件头并跳过已有文件，`--overwrite` 强制重下。
+- 默认区域 `--bbox 100 180 0 60`（顺序 `W E S N`），起始日期不早于 `1940-01-01`，默认输出 `data/era5`，按月保存为 `era5_<mode>_<起>_<止>.nc`；若 CDS 因混选瞬时量与累计量返回包含多个 `.nc` 的 ZIP，则原样保存为 `.zip`（单文件 ZIP 会自动解包为 `.nc`）。重跑自动校验文件头并跳过已有文件，`--overwrite` 强制重下并在 `.nc`/`.zip` 形态切换时自动清理旧后缀文件。
 - 符号约定：热通量与辐射**向下为正**；蒸发通常为**负值**（水分离开地表），计算海洋 `P-E` 前须统一符号。`hourly` 中热量（J/m²）与风应力（N·s/m²）为前一小时累计量，计算 UTC 日均通量应取当天 01 时至次日 00 时共 24 个时次求和除以 86400。
 - 近 3 个月内的日期可能包含尚未定稿的初步 ERA5T 数据，脚本会打印提示但不阻止下载。
 - 若需大规模云端按变量/时间快速切片，可参考 Google Cloud 托管的 [ARCO-ERA5](https://github.com/google-research/arco-era5)（Zarr）。

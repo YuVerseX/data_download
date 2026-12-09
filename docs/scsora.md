@@ -19,7 +19,7 @@ python download_scsora.py 2001,2003-2005 -o data/scsora --stop-on-error
 
 - 位置参数 `years` 必填，支持 2001 起单年、区间或逗号组合（具体已发布年份以远端 HEAD 响应为准）；输出文件 `SCSORA_daily_<YYYY>.nc`，默认目录 `data/scsora`。
 - 每年原件约 `172 GiB`，下载前请先用 `-n` 核对体积与磁盘可用空间。
-- 断点续传：按年串行写入 `.part`，中断后重跑相同命令通过 HTTP `Range` + `ETag` 续传；完成后校验字节数并原子替换为正式文件。`--overwrite` 会清理残留 `.part` 从头重下并覆盖目标文件。
+- 断点续传：按年串行写入 `.part`，中断后重跑相同命令通过 HTTP `Range` + `ETag` 续传；完成后校验字节数并原子替换为正式文件。`--overwrite` 忽略已有正式文件并在下载完成后原子替换，同时保留有效 `.part` 续传（仅在 `.part` 超长或远端变更返回 HTTP 200 时自动从零重下）。
 - 命令行单行替代（无需 Python 脚本，单年直下并支持续传）：
   - `curl -C - -O https://www.hellosea.org.cn/SCSORA/SCSORA_daily_2001.nc`
   - `aria2c -c -x 4 -s 4 https://www.hellosea.org.cn/SCSORA/SCSORA_daily_2001.nc`

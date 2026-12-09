@@ -15,6 +15,7 @@ DATA_REL = "http://esipfed.org/ns/fedsearch/1.1/data#"
 DEFAULT_TOKEN = Path.home() / ".edl_token"
 _NC_LOCK, _SESS_LOCK, _LOCAL = threading.Lock(), threading.Lock(), threading.local()
 _SESSIONS: list[requests.Session] = []
+_SECRET_RE = re.compile(r"(?i)((?:token|apikey|api_key|key|password|secret|signature|authorization)\s*[=:]\s*(?:bearer\s+|basic\s+)?|bearer\s+|basic\s+)[^\s&'\";]+")
 
 
 class EarthdataSession(requests.Session):
@@ -25,7 +26,7 @@ class EarthdataSession(requests.Session):
 
 
 def mask(err: object) -> str:
-    return re.sub(r"(?i)(Bearer\s+|Authorization['\"]?\s*[:=]\s*['\"]?\S+\s*)\S+", r"\1***", str(err))
+    return _SECRET_RE.sub(r"\1***", str(err))
 
 
 def get_session(token: str) -> EarthdataSession:
@@ -67,8 +68,10 @@ def resolve_ranges(years_str: str | None, start_date: str | None, end_date: str 
 
 
 def load_token(explicit: Path | None) -> str:
-    if explicit is not None and not explicit.is_file():
-        raise RuntimeError(f"指定的 token 文件不存在：{explicit}")
+    if explicit is not None:
+        explicit = explicit.expanduser()
+        if not explicit.is_file():
+            raise RuntimeError(f"指定的 token 文件不存在：{explicit}")
     env = "" if explicit else os.environ.get("EARTHDATA_TOKEN", "").strip()
     path = explicit or DEFAULT_TOKEN
     token = env or (path.read_text(encoding="utf-8").strip() if path.is_file() else "")
@@ -129,8 +132,22 @@ def verify_nc(path: Path) -> bool:
             return False
 
 
+def build_encoding(ds) -> dict[str, dict[str, object]]:
+    keep = ("dtype", "scale_factor", "add_offset", "_FillValue")
+    for var in ds.variables.values():
+        var.attrs.pop("_ChunkSizes", None)
+        for k in ("chunksizes", "preferred_chunks", "original_shape", "source"):
+            var.encoding.pop(k, None)
+    enc: dict[str, dict[str, object]] = {}
+    for v in ds.data_vars:
+        e = {k: ds[v].encoding[k] for k in keep if k in ds[v].encoding}
+        e.update(zlib=True, complevel=1)
+        enc[v] = e
+    return enc
+
+
 def download_one(url: str, target: Path, bbox: tuple[float, float, float, float], token: str, overwrite: bool, retries: int, timeout: int, stop: threading.Event) -> tuple[str, int]:
-    import xarray as xr
+    import numpy as np, xarray as xr
     if stop.is_set():
         return "aborted", 0
     if not overwrite and target.exists() and verify_nc(target):
@@ -160,17 +177,31 @@ def download_one(url: str, target: Path, bbox: tuple[float, float, float, float]
                 with _NC_LOCK:
                     with xr.open_dataset(raw_nc, decode_timedelta=False) as ds:
                         lat_n, lon_n = ("lat" if "lat" in ds.coords else "latitude"), ("lon" if "lon" in ds.coords else "longitude")
-                        lon_min = float(ds[lon_n].min())
+                        lon64 = ds[lon_n].values.astype(np.float64, copy=False)
+                        lon_min = float(np.nanmin(lon64))
+                        new_lon = None
                         if lon_min < 0 and e > 180:
-                            ds = ds.assign_coords({lon_n: (ds[lon_n] % 360) if w >= 0 else ((ds[lon_n] - w) % 360) + w}).sortby(lon_n)
+                            if w >= 0:
+                                new_lon = lon64 % 360.0
+                                new_lon = np.where(new_lon >= 360.0, 0.0, new_lon)
+                            else:
+                                new_lon = ((lon64 - w) % 360.0) + w
+                                new_lon = np.where(new_lon >= w + 360.0, w, new_lon)
                         elif lon_min >= 0 and w < 0:
-                            ds = ds.assign_coords({lon_n: (((ds[lon_n] + 180) % 360) - 180) if e <= 180 else ((ds[lon_n] - w) % 360) + w}).sortby(lon_n)
+                            if e <= 180:
+                                new_lon = ((lon64 + 180.0) % 360.0) - 180.0
+                                new_lon = np.where(new_lon >= 180.0, -180.0, new_lon)
+                            else:
+                                new_lon = ((lon64 - w) % 360.0) + w
+                                new_lon = np.where(new_lon >= w + 360.0, w, new_lon)
+                        if new_lon is not None:
+                            ds = ds.assign_coords({lon_n: (ds[lon_n].dims, new_lon, dict(ds[lon_n].attrs))}).sortby(lon_n)
                         lat_v = ds[lat_n].values
                         sub = ds.sel({lat_n: slice(s, n) if lat_v[0] < lat_v[-1] else slice(n, s), lon_n: slice(w, e)}).load()
                         if "sea_surface_temperature" not in sub.data_vars or sub["sea_surface_temperature"].size == 0:
                             raise ValueError(f"裁剪结果为空（bbox={bbox}）")
                         part = Path(tmp) / f"{target.name}.part"
-                        sub.to_netcdf(part, engine="netcdf4", encoding={v: {"zlib": True, "complevel": 1} for v in sub.data_vars})
+                        sub.to_netcdf(part, engine="netcdf4", encoding=build_encoding(sub))
                     size = part.stat().st_size
                     part.replace(target)
                 return "done", size
@@ -179,7 +210,7 @@ def download_one(url: str, target: Path, bbox: tuple[float, float, float, float]
         except Exception as exc:
             last_err = mask(exc)
         if i < retries and not stop.is_set():
-            time.sleep(min(30, 2 ** i) + random.uniform(0, 1))
+            stop.wait(min(30, 2 ** i) + random.uniform(0, 1))
     raise RuntimeError(last_err)
 
 
@@ -202,14 +233,17 @@ def main(argv: list[str] | None = None) -> int:
         bbox, ranges = validate_bbox(args.bbox), resolve_ranges(args.years, args.start_date, args.end_date)
         if args.retries < 1 or args.timeout < 1:
             raise ValueError("--retries 和 --timeout 须 >= 1")
+        if not 1 <= args.jobs <= 12:
+            raise ValueError("--jobs 须在 1-12 之间")
     except ValueError as exc:
-        print(f"参数错误：{exc}", file=sys.stderr)
-        return 1
+        p.error(str(exc))
 
+    output = args.output.expanduser().resolve()
+    sensors = list(dict.fromkeys(args.sensors))
     tasks: list[tuple[str, str, str]] = []
     try:
         with requests.Session() as cmr:
-            for sen in args.sensors:
+            for sen in sensors:
                 cid, short = SENSORS[sen]
                 for s, e in ranges:
                     items = search_granules(cmr, cid, s, e, args.retries, args.timeout)
@@ -224,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         print("未找到匹配的 granule。", file=sys.stderr)
         return 1
     if args.dry_run:
-        print(f"DRY-RUN 合计：{len(tasks)} 个文件 | bbox={list(bbox)} | 输出目录={args.output}")
+        print(f"DRY-RUN 合计：{len(tasks)} 个文件 | bbox={list(bbox)} | 输出目录={output}")
         return 0
     for pkg in ("numpy", "xarray", "netCDF4"):
         if importlib.util.find_spec(pkg) is None:
@@ -237,9 +271,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     stop, counts, total_bytes, aborted, auth_err = threading.Event(), {"done": 0, "skipped": 0, "failed": 0, "aborted": 0}, 0, False, None
-    ex = futures.ThreadPoolExecutor(max_workers=max(1, min(12, args.jobs)))
+    ex = futures.ThreadPoolExecutor(max_workers=args.jobs)
+    fmap: dict[futures.Future[tuple[str, int]], str] = {}
     try:
-        fmap = {ex.submit(download_one, url, args.output / sen / d[:4] / f"{sen.upper()}_L3U_{d}.nc", bbox, token, args.overwrite, args.retries, args.timeout, stop): f"{sen}:{d}" for sen, d, url in tasks}
+        fmap = {ex.submit(download_one, url, output / sen / d[:4] / f"{sen.upper()}_L3U_{d}.nc", bbox, token, args.overwrite, args.retries, args.timeout, stop): f"{sen}:{d}" for sen, d, url in tasks}
         for fut in tqdm(futures.as_completed(fmap), total=len(fmap), unit="day", disable=None):
             try:
                 st, nb = fut.result()
@@ -259,11 +294,22 @@ def main(argv: list[str] | None = None) -> int:
         print("\n已中断，重跑可续传。", file=sys.stderr)
         return 130
     finally:
-        ex.shutdown(wait=not aborted, cancel_futures=aborted)
-        with _SESS_LOCK:
-            for s in _SESSIONS:
-                s.close()
-            _SESSIONS.clear()
+        still: set[futures.Future[tuple[str, int]]] = set()
+        if aborted:
+            stop.set()
+            for fut in fmap:
+                fut.cancel()
+            running = [fut for fut in fmap if not fut.done()]
+            if running:
+                _, still = futures.wait(running, timeout=5.0)
+            ex.shutdown(wait=not still, cancel_futures=True)
+        else:
+            ex.shutdown(wait=True)
+        if not still:
+            with _SESS_LOCK:
+                for s in _SESSIONS:
+                    s.close()
+                _SESSIONS.clear()
     print(f"完成：{counts}，已保存 {total_bytes / 1e6:.1f} MB")
     return 1 if (auth_err or counts["failed"]) else 0
 

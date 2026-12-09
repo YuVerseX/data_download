@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import csv
+import importlib.util
 import io
+import math
 import random
 import re
 import sys
@@ -21,7 +24,8 @@ DEFAULT_BBOX = (137.0, 160.0, 23.0, 41.0)
 FATAL_HTTP = frozenset({400, 401, 403, 404, 410, 422})
 STRING_COLS = ("ID", "WMO", "typebuoy")
 FLOAT_MEASURE_COLS = ("ve", "vn", "err_lat", "err_lon", "err_ve", "err_vn", "sst", "err_sst")
-MISSING_SENTINELS = frozenset({"", "nan", "none", "null", "0", "0.0", "-999", "-999.0", "-999999", "-999999.0"})
+MISSING_SENTINELS = frozenset({"", "nan", "none", "null", "-999", "-999.0", "-999999", "-999999.0"})
+UNCERTAIN_SENTINELS = frozenset({"0", "0.0"})
 DATASETS = {
     "hourly": {
         "id": "drifter_hourly_qc", "prefix": "GDP_hourly", "cadence_hours": 1,
@@ -52,14 +56,20 @@ def parse_year_specs(specs: list[str] | str) -> list[int]:
 
 def validate_bbox(bbox: list[float]) -> tuple[float, float, float, float]:
     w, e, s, n = bbox
-    if not (-180.0 <= w < e <= 360.0 and -90.0 <= s < n <= 90.0):
-        raise ValueError("bbox 须满足 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if not all(math.isfinite(v) for v in bbox) or not (-180.0 <= w < e <= 360.0 and (e - w) <= 360.0 and -90.0 <= s < n <= 90.0):
+        raise ValueError("bbox 须满足 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
     return (w, e, s, n)
 
 
-def query_dataset_bounds(session: requests.Session, retries: int = 3, timeout: int = 30) -> dict[str, tuple[str, str]]:
-    import pandas as pd
+def lon_segments(w: float, e: float) -> list[tuple[float, float, bool]]:
+    if e <= 180.0:
+        return [(w, e, False)]
+    if w >= 180.0:
+        return [(w - 360.0, e - 360.0, False)]
+    return [(w, 180.0, False), (-180.0, e - 360.0, True)]
 
+
+def query_dataset_bounds(session: requests.Session, retries: int = 3, timeout: int = 30) -> dict[str, tuple[str, str]]:
     url, last_err = f"{ERDDAP_SERVER}/tabledap/allDatasets.csv?datasetID,minTime,maxTime", "未知错误"
     for attempt in range(1, retries + 1):
         try:
@@ -67,11 +77,15 @@ def query_dataset_bounds(session: requests.Session, retries: int = 3, timeout: i
             if r.status_code in FATAL_HTTP:
                 raise ValueError(f"HTTP {r.status_code} {r.reason}: {r.text[:200]}")
             r.raise_for_status()
-            df = pd.read_csv(io.StringIO(r.text), skiprows=[1])
+            rows = list(csv.reader(io.StringIO(r.text)))
+            if len(rows) < 3:
+                raise RuntimeError("ERDDAP allDatasets 响应内容异常")
+            idx = {name.strip(): i for i, name in enumerate(rows[0])}
+            i_id, i_min, i_max = idx["datasetID"], idx["minTime"], idx["maxTime"]
             return {
-                str(row["datasetID"]).strip(): (str(row["minTime"]).strip(), str(row["maxTime"]).strip())
-                for _, row in df.iterrows()
-                if str(row["datasetID"]).strip() in ("drifter_hourly_qc", "drifter_6hour_qc")
+                row[i_id].strip(): (row[i_min].strip(), row[i_max].strip())
+                for row in rows[2:]
+                if len(row) > max(i_id, i_min, i_max) and row[i_id].strip() in ("drifter_hourly_qc", "drifter_6hour_qc")
             }
         except ValueError:
             raise
@@ -90,11 +104,17 @@ def resolve_dataset_for_year(year: int, choice: str, bounds: dict[str, tuple[str
     return "hourly" if year <= 2021 else "6hour"
 
 
-def build_month_url(dataset_key: str, year: int, month: int, bbox: tuple[float, float, float, float]) -> str:
+def build_month_url(dataset_key: str, year: int, month: int, bbox: tuple[float, float, float, float],
+                    lon_range: tuple[float, float] | None = None, strict_west: bool = False) -> str:
     spec, (w, e, s, n) = DATASETS[dataset_key], bbox
+    if lon_range is None:
+        lw, le, strict_west = lon_segments(w, e)[0]
+    else:
+        lw, le = lon_range
     last_day = calendar.monthrange(year, month)[1]
     t0, t1 = f"{year}-{month:02d}-01T00:00:00Z", f"{year}-{month:02d}-{last_day:02d}T23:59:59Z"
-    query = f"{','.join(spec['vars'])}&time>={t0}&time<={t1}&latitude>={s}&latitude<={n}&longitude>={w}&longitude<={e}"
+    op_w = ">" if strict_west else ">="
+    query = f"{','.join(spec['vars'])}&time>={t0}&time<={t1}&latitude>={s}&latitude<={n}&longitude{op_w}{lw}&longitude<={le}"
     return f"{ERDDAP_SERVER}/tabledap/{spec['id']}.csvp?{urllib.parse.quote(query, safe=',&=:-TZ')}"
 
 
@@ -131,20 +151,26 @@ def _apply_drogue_status(merged):
 
     merged["time"] = pd.to_datetime(merged["time"], format="ISO8601", utc=True, errors="coerce")
     raw = merged["drogue_lost_date"].astype("string").str.strip()
-    is_missing = raw.isna() | raw.str.lower().isin(MISSING_SENTINELS)
-    parsed = pd.to_datetime(raw.where(~is_missing), format="ISO8601", utc=True, errors="coerce")
-    bad = ~is_missing & parsed.isna()
+    raw_low = raw.str.lower()
+    is_missing = raw.isna() | raw_low.isin(MISSING_SENTINELS)
+    is_uncertain = raw_low.isin(UNCERTAIN_SENTINELS)
+    parsed = pd.to_datetime(raw.where(~(is_missing | is_uncertain)), format="ISO8601", utc=True, errors="coerce")
+    epoch0 = parsed.notna() & (parsed <= pd.Timestamp("1970-01-01T00:00:00Z"))
+    bad = ~(is_missing | is_uncertain) & parsed.isna()
     if bad.any():
         print(f"  [WARN] {int(bad.sum())} 条异常 drogue_lost_date（示例: {raw[bad].unique()[:5].tolist()}），标记为无水帆",
               file=sys.stderr)
+    parsed = parsed.mask(epoch0)
     merged["drogue_lost_date"] = parsed
     merged["drogue_status"] = is_missing | (parsed.notna() & (merged["time"] < parsed))
     return merged
 
 
-def fetch_month(dataset_key: str, year: int, month: int, bbox: tuple[float, float, float, float],
-                retries: int, timeout: int, session: requests.Session):
-    url, last_err = build_month_url(dataset_key, year, month, bbox), "未知错误"
+def _fetch_segment(dataset_key: str, year: int, month: int, bbox: tuple[float, float, float, float],
+                   lon_range: tuple[float, float], strict_west: bool,
+                   retries: int, timeout: int, session: requests.Session):
+    url = build_month_url(dataset_key, year, month, bbox, lon_range=lon_range, strict_west=strict_west)
+    last_err = "未知错误"
     for attempt in range(1, retries + 1):
         try:
             r = session.get(url, timeout=timeout)
@@ -163,6 +189,20 @@ def fetch_month(dataset_key: str, year: int, month: int, bbox: tuple[float, floa
         if attempt < retries:
             time.sleep(min(20, 2 ** attempt) + random.uniform(0, 1))
     raise RuntimeError(f"{DATASETS[dataset_key]['id']} {year}-{month:02d} 失败：{last_err}")
+
+
+def fetch_month(dataset_key: str, year: int, month: int, bbox: tuple[float, float, float, float],
+                retries: int, timeout: int, session: requests.Session):
+    import pandas as pd
+
+    segs = lon_segments(bbox[0], bbox[1])
+    parts = [df for lw, le, strict_w in segs
+             if (df := _fetch_segment(dataset_key, year, month, bbox, (lw, le), strict_w, retries, timeout, session)) is not None and not df.empty]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return pd.concat(parts, ignore_index=True).drop_duplicates(subset=["ID", "time"]).reset_index(drop=True)
 
 
 def download_year(year: int, dataset_key: str, bbox: tuple[float, float, float, float],
@@ -206,7 +246,9 @@ def download_year(year: int, dataset_key: str, bbox: tuple[float, float, float, 
         part.unlink(missing_ok=True)
 
     n_vel = int((merged["ve"].notna() & merged["vn"].notna()).sum())
-    t0, t1 = merged["time"].min().strftime("%Y-%m-%d"), merged["time"].max().strftime("%Y-%m-%d")
+    t_min, t_max = merged["time"].min(), merged["time"].max()
+    t0 = t_min.strftime("%Y-%m-%d") if pd.notna(t_min) else "N/A"
+    t1 = t_max.strftime("%Y-%m-%d") if pd.notna(t_max) else "N/A"
     print(f"  [DONE] {target.name} [{spec['id']}]: {len(merged):,} 行 ({n_vel:,} 有效流速), "
           f"{merged['ID'].nunique()} 浮标, {t0}..{t1} ({target.stat().st_size / 1e6:.2f} MB)")
     return "done", len(merged)
@@ -217,22 +259,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("years", nargs="+", help="年份或区间，如 2022,2024-2025")
     p.add_argument("--dataset", choices=("auto", "hourly", "6hour"), default="auto", help="ERDDAP 表（默认 auto）")
     p.add_argument("--bbox", nargs=4, type=float, metavar=("W", "E", "S", "N"), default=list(DEFAULT_BBOX),
-                   help="经纬度范围 W E S N（默认 137 160 23 41）")
-    p.add_argument("-o", "--output", type=Path, default=Path("data/gdp_drifters"), help="输出目录（默认 data/gdp_drifters）")
+                   help="经纬度范围 W E S N（默认 137 160 23 41，支持跨日界线自动两段查询）")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/gdp_drifters"), help="输出目录（默认 data/gdp_drifters）")
     p.add_argument("--all-drifters", action="store_true", help="保留全部浮标（默认仅保留带水帆样本）")
     p.add_argument("--retries", type=int, default=3, help="单月最大重试次数（默认 3）")
     p.add_argument("--timeout", type=int, default=90, help="HTTP 超时秒数（默认 90）")
     p.add_argument("--overwrite", action="store_true", help="覆盖已存在的有效年度文件")
+    p.add_argument("--stop-on-error", action="store_true", help="任一年份失败后立即停止")
     p.add_argument("-n", "--dry-run", action="store_true", help="查询覆盖范围并打印计划，不创建目录或下载")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    p = build_parser()
+    args = p.parse_args(argv)
     try:
         years, bbox = parse_year_specs(args.years), validate_bbox(args.bbox)
         if args.retries < 1 or args.timeout < 1:
             raise ValueError("--retries 与 --timeout 须为正整数")
+    except (ValueError, argparse.ArgumentTypeError) as exc:
+        p.error(str(exc))
+
+    output = args.output.expanduser().resolve()
+    try:
+        if not args.dry_run:
+            for pkg in ("pandas", "pyarrow"):
+                if importlib.util.find_spec(pkg) is None:
+                    print(f"缺少依赖 {pkg}，请安装：python -m pip install -r requirements.txt", file=sys.stderr)
+                    return 1
         with requests.Session() as session:
             bounds = query_dataset_bounds(session, args.retries, min(30, args.timeout)) if (
                 args.dataset == "auto" or args.dry_run) else None
@@ -240,19 +294,31 @@ def main(argv: list[str] | None = None) -> int:
                 print("DRY-RUN：AOML ERDDAP 实时覆盖范围：")
                 for ds_id, (t0, t1) in sorted((bounds or {}).items()):
                     print(f"  {ds_id:20s}: {t0} .. {t1}")
-                print(f"  bbox={bbox} | drogued_only={not args.all_drifters} | sst=degree_C | output={args.output}")
+                segs = lon_segments(bbox[0], bbox[1])
+                seg_desc = " + ".join(f"[{lw}, {le}]" for lw, le, _ in segs)
+                print(f"  bbox={bbox} (ERDDAP 经度段: {seg_desc}) | drogued_only={not args.all_drifters} | sst=degree_C | output={output}")
                 for y in years:
                     ds_key = resolve_dataset_for_year(y, args.dataset, bounds)
                     print(f"  {y} -> {DATASETS[ds_key]['id']} ({DATASETS[ds_key]['prefix']}_{y}.parquet)")
                 return 0
+            counts = {"done": 0, "skipped": 0, "empty": 0, "failed": 0}
             for y in years:
                 ds_key = resolve_dataset_for_year(y, args.dataset, bounds)
                 max_t = (bounds or {}).get(DATASETS[ds_key]["id"], ("", ""))[1]
                 if max_t and max_t[:10] < f"{y}-01-01":
                     print(f"  [WARN] {DATASETS[ds_key]['id']} 仅覆盖至 {max_t}，早于 {y} ({date.today()})", file=sys.stderr)
-                download_year(y, ds_key, bbox, args.output, not args.all_drifters,
-                              args.retries, args.timeout, args.overwrite, session)
-        return 0
+                try:
+                    st, _ = download_year(y, ds_key, bbox, output, not args.all_drifters,
+                                          args.retries, args.timeout, args.overwrite, session)
+                    counts[st] += 1
+                except Exception as exc:
+                    counts["failed"] += 1
+                    print(f"  [ERR] {y} 失败：{exc}", file=sys.stderr)
+                    if args.stop_on_error:
+                        break
+            if len(years) > 1 or counts["failed"]:
+                print("汇总:", counts)
+            return 1 if counts["failed"] else 0
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)
         return 130

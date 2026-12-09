@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gzip
+import math
 import random
 import re
 import sys
@@ -39,7 +40,7 @@ class Profile(NamedTuple):
 def get_session() -> requests.Session:
     if (sess := getattr(_LOCAL, "session", None)) is None:
         sess = requests.Session()
-        sess.headers["User-Agent"] = "argo-downloader/2.0"
+        sess.headers.update({"User-Agent": "argo-downloader/2.0", "Accept-Encoding": "identity"})
         _LOCAL.session = sess
         with _LOCK:
             _SESSIONS.append(sess)
@@ -70,29 +71,61 @@ def parse_years(spec: str) -> set[int]:
 
 
 def has_magic(path: Path, prefixes: tuple[bytes, ...]) -> bool:
-    if not path.is_file() or path.stat().st_size <= 4:
+    try:
+        if not path.is_file() or path.stat().st_size <= 4:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        return any(head.startswith(p) for p in prefixes)
+    except OSError:
         return False
-    with path.open("rb") as fh:
-        head = fh.read(4)
-    return any(head.startswith(p) for p in prefixes)
 
 
-def http_download(url: str, target: Path, prefixes: tuple[bytes, ...]) -> int:
+def is_valid_gzip(path: Path) -> bool:
+    if not has_magic(path, GZ_MAGIC):
+        return False
+    try:
+        with gzip.open(path, "rb") as fh:
+            while fh.read(CHUNK_SIZE):
+                pass
+        return True
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return False
+
+
+def float_id(path: str) -> str:
+    parts = path.split("/")
+    return parts[1] if len(parts) > 1 else ""
+
+
+def http_download(url: str, target: Path, prefixes: tuple[bytes, ...],
+                  stop: threading.Event | None = None, check_gzip: bool = False) -> int:
     part, last_err = target.with_name(target.name + ".part"), "未知错误"
     try:
         for attempt in range(1, RETRIES + 1):
+            if stop is not None and stop.is_set():
+                return 0
             try:
                 with get_session().get(url, stream=True, timeout=TIMEOUT) as resp:
                     if resp.status_code in FATAL_HTTP:
                         raise ValueError(f"HTTP {resp.status_code} {resp.reason}")
                     resp.raise_for_status()
+                    expected = resp.headers.get("Content-Length")
+                    enc = (resp.headers.get("Content-Encoding") or "").strip().lower()
                     size = 0
                     with part.open("wb") as out:
                         for chunk in resp.iter_content(CHUNK_SIZE):
+                            if stop is not None and stop.is_set():
+                                return 0
                             if chunk:
                                 out.write(chunk)
                                 size += len(chunk)
-                if not has_magic(part, prefixes):
+                if expected and expected.isdigit() and enc in ("", "identity") and size != int(expected):
+                    raise RuntimeError(f"文件大小不完整（{size} / {expected}）")
+                if check_gzip:
+                    if not is_valid_gzip(part):
+                        raise RuntimeError("gzip 完整性校验失败或文件截断")
+                elif not has_magic(part, prefixes):
                     raise RuntimeError("文件头校验失败或文件为空")
                 part.replace(target)
                 return size
@@ -100,8 +133,14 @@ def http_download(url: str, target: Path, prefixes: tuple[bytes, ...]) -> int:
                 raise
             except (requests.RequestException, OSError, RuntimeError) as exc:
                 last_err = str(exc) or type(exc).__name__
-            if attempt < RETRIES:
-                time.sleep(min(2 ** attempt, 30) + random.uniform(0, 1))
+            finally:
+                part.unlink(missing_ok=True)
+            if attempt < RETRIES and (stop is None or not stop.is_set()):
+                delay = min(2 ** attempt, 30) + random.uniform(0, 1)
+                if stop is not None:
+                    stop.wait(delay)
+                else:
+                    time.sleep(delay)
         raise RuntimeError(last_err)
     finally:
         part.unlink(missing_ok=True)
@@ -140,7 +179,7 @@ def summarize(profiles: list[Profile], bbox: tuple[float, float, float, float]) 
     print(f"\n范围: {w}..{e}°E, {s}..{n}°N | 剖面: {len(profiles)} 条")
     if not profiles:
         return
-    floats = {p.path.split("/")[1] for p in profiles}
+    floats = {fid for p in profiles if (fid := float_id(p.path))}
     dated = [p for p in profiles if len(p.date) >= 4 and p.date[:4].isdigit()]
     modes = Counter("D" if p.path.rsplit("/", 1)[-1].startswith("D") else "R" for p in profiles)
     print(f"浮标: {len(floats)} 个 | 预计体积: {fmt_bytes(len(profiles) * AVG_PROFILE_BYTES)} "
@@ -151,22 +190,25 @@ def summarize(profiles: list[Profile], bbox: tuple[float, float, float, float]) 
               + ", ".join(f"{yr}:{per_year[yr]}" for yr in sorted(per_year)))
 
 
-def download_all(profiles: list[Profile], out_dir: Path, jobs: int, overwrite: bool) -> tuple[int, int, list[str]]:
-    root, done, skipped, failures = out_dir / "dac", 0, 0, []
+def download_all(profiles: list[Profile], out_dir: Path, jobs: int, overwrite: bool) -> tuple[int, int, list[str], bool]:
+    root, done, skipped, failures, stop, interrupted = out_dir / "dac", 0, 0, [], threading.Event(), False
 
     def worker(prof: Profile) -> tuple[str, str]:
+        if stop.is_set():
+            return "aborted", ""
         target = root / prof.path
         try:
             if not overwrite and has_magic(target, NC_MAGIC):
                 return "exists", ""
             target.parent.mkdir(parents=True, exist_ok=True)
-            http_download(f"{BASE_URL}/dac/{prof.path}", target, NC_MAGIC)
-            return "done", ""
+            http_download(f"{BASE_URL}/dac/{prof.path}", target, NC_MAGIC, stop=stop)
+            return ("aborted", "") if stop.is_set() else ("done", "")
         except Exception as exc:
             return "failed", str(exc) or type(exc).__name__
 
     it, in_flight = iter(profiles), {}
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    still: set[concurrent.futures.Future[tuple[str, str]]] = set()
     try:
         with tqdm(total=len(profiles), unit="个", desc="剖面", disable=None) as pbar:
             while True:
@@ -182,9 +224,18 @@ def download_all(profiles: list[Profile], out_dir: Path, jobs: int, overwrite: b
                     if status == "failed":
                         failures.append(f"{prof.path}\t{detail}")
                     pbar.update(1)
+    except KeyboardInterrupt:
+        interrupted = True
+        stop.set()
+        for fut in in_flight:
+            fut.cancel()
+        running = [fut for fut in in_flight if not fut.done()]
+        if running:
+            _, still = concurrent.futures.wait(running, timeout=5.0)
+        raise
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
-    return done, skipped, failures
+        pool.shutdown(wait=not (interrupted and still), cancel_futures=True)
+    return done, skipped, failures, bool(still)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -193,22 +244,23 @@ def main(argv: list[str] | None = None) -> int:
                    help="经纬度范围 W E S N（默认 105 121 2 25）")
     p.add_argument("--years", type=parse_years, help="限定年份，如 2010-2020 或 2010,2013-2015")
     p.add_argument("--mode", choices=("all", "D", "R"), default="all", help="模式：D 延时、R 实时、all 全部")
-    p.add_argument("-o", "--output", type=Path, default=Path("data/argo"), help="输出目录（默认 data/argo）")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/argo"), help="输出目录（默认 data/argo）")
     p.add_argument("-j", "--jobs", type=int, default=4, help=f"并发数，1..{MAX_JOBS}（默认 4）")
     p.add_argument("--refresh-index", action="store_true", help="强制重新下载全局索引")
     p.add_argument("--overwrite", action="store_true", help="覆盖已存在的有效剖面")
     p.add_argument("-n", "--dry-run", action="store_true", help="仅筛选统计，不创建目录或下载剖面")
     args = p.parse_args(argv)
+    w, e, s, n = args.bbox
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180.0 <= w < e <= 360.0 and (e - w) <= 360.0 and -90.0 <= s < n <= 90.0):
+        p.error("bbox 须满足 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
+    if not 1 <= args.jobs <= MAX_JOBS:
+        p.error(f"--jobs 须在 1..{MAX_JOBS} 之间")
+    keep_sessions = False
     try:
-        w, e, s, n = args.bbox
-        if not (-180.0 <= w < e <= 360.0 and -90.0 <= s < n <= 90.0):
-            raise ValueError("bbox 须满足 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
-        if not 1 <= args.jobs <= MAX_JOBS:
-            raise ValueError(f"--jobs 须在 1..{MAX_JOBS} 之间")
         bbox, out_dir = (w, e, s, n), args.output.expanduser().resolve()
         cache = out_dir / INDEX_NAME
-        use_cached = (not args.refresh_index and has_magic(cache, GZ_MAGIC)
-                      and (time.time() - cache.stat().st_mtime) < INDEX_MAX_AGE)
+        use_cached = (not args.refresh_index and cache.is_file()
+                      and (time.time() - cache.stat().st_mtime) < INDEX_MAX_AGE and is_valid_gzip(cache))
 
         if args.dry_run:
             if use_cached:
@@ -217,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
                 with tempfile.TemporaryDirectory(prefix="argo-idx-") as tmp:
                     tmp_idx = Path(tmp) / INDEX_NAME
                     print(f"临时拉取索引（不创建输出目录）: {BASE_URL}/{INDEX_NAME}")
-                    http_download(f"{BASE_URL}/{INDEX_NAME}", tmp_idx, GZ_MAGIC)
+                    http_download(f"{BASE_URL}/{INDEX_NAME}", tmp_idx, GZ_MAGIC, check_gzip=True)
                     profiles = read_index(tmp_idx, bbox, args.years, args.mode)
             summarize(profiles, bbox)
             print("\n--dry-run：未创建目录，未下载剖面")
@@ -226,19 +278,24 @@ def main(argv: list[str] | None = None) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         if not use_cached:
             print(f"下载索引 {BASE_URL}/{INDEX_NAME}")
-            print(f"索引就绪（{fmt_bytes(http_download(f'{BASE_URL}/{INDEX_NAME}', cache, GZ_MAGIC))}）")
+            print(f"索引就绪（{fmt_bytes(http_download(f'{BASE_URL}/{INDEX_NAME}', cache, GZ_MAGIC, check_gzip=True))}）")
         profiles = read_index(cache, bbox, args.years, args.mode)
         summarize(profiles, bbox)
-        with (out_dir / SELECTED_NAME).open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write("file,date,latitude,longitude,institution,mode,float_id\n")
-            for x in profiles:
-                tag = "D" if x.path.rsplit("/", 1)[-1].startswith("D") else "R"
-                fh.write(f"{x.path},{x.date},{x.lat},{x.lon},{x.institution},{tag},{x.path.split('/')[1]}\n")
+        sel_target, sel_part = out_dir / SELECTED_NAME, out_dir / f"{SELECTED_NAME}.part"
+        try:
+            with sel_part.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write("file,date,latitude,longitude,institution,mode,float_id\n")
+                for x in profiles:
+                    tag = "D" if x.path.rsplit("/", 1)[-1].startswith("D") else "R"
+                    fh.write(f"{x.path},{x.date},{x.lat},{x.lon},{x.institution},{tag},{float_id(x.path)}\n")
+            sel_part.replace(sel_target)
+        finally:
+            sel_part.unlink(missing_ok=True)
         if not profiles:
             return 0
 
         print(f"\n开始下载 {len(profiles)} 个剖面到 {out_dir / 'dac'}，并发 {args.jobs}")
-        done, skipped, failures = download_all(profiles, out_dir, args.jobs, args.overwrite)
+        done, skipped, failures, keep_sessions = download_all(profiles, out_dir, args.jobs, args.overwrite)
         print(f"\n汇总：新下载 {done}，跳过 {skipped}，失败 {len(failures)}")
         report = out_dir / FAILED_NAME
         if failures:
@@ -248,16 +305,18 @@ def main(argv: list[str] | None = None) -> int:
         report.unlink(missing_ok=True)
         return 0
     except KeyboardInterrupt:
+        keep_sessions = True
         print("\n已中断，重跑相同命令可继续。", file=sys.stderr)
         return 130
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     finally:
-        with _LOCK:
-            for s in _SESSIONS:
-                s.close()
-            _SESSIONS.clear()
+        if not keep_sessions:
+            with _LOCK:
+                for s in _SESSIONS:
+                    s.close()
+                _SESSIONS.clear()
 
 
 if __name__ == "__main__":

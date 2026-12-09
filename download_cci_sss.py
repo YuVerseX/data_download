@@ -17,8 +17,8 @@ XLINK_TITLE, FIRST_YEAR = "{http://www.w3.org/1999/xlink}title", 2010
 
 def validate_bbox(b: list[float]) -> tuple[float, float, float, float]:
     w, e, s, n = b
-    if not all(math.isfinite(v) for v in b) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
-        raise ValueError("bbox 须为 W E S N，满足 -180<=W<E<=360 且 -90<=S<N<=90")
+    if not all(math.isfinite(v) for v in b) or not (-180 <= w < e <= 360 and (e - w) <= 360 and -90 <= s < n <= 90):
+        raise ValueError("bbox 须为 W E S N，满足 -180<=W<E<=360、E-W<=360 且 -90<=S<N<=90")
     if e > 180:
         raise ValueError("CCI SSS OPeNDAP 经度轴为 [-180, 180]，单段服务端裁剪不支持 E > 180")
     return w, e, s, n
@@ -78,9 +78,13 @@ def download_day(url_path: str, target: Path, bbox: tuple[float, float, float, f
                     raise ValueError(f"裁剪结果为空（bbox={bbox}）")
                 for var in sub.variables.values():
                     var.attrs.pop("_ChunkSizes", None)
+                    for k in ("chunksizes", "preferred_chunks", "original_shape", "source"):
+                        var.encoding.pop(k, None)
                 with tempfile.TemporaryDirectory(prefix=".cci-", dir=target.parent) as tmp:
                     part = Path(tmp) / f"{target.name}.part"
-                    sub.to_netcdf(part, engine="netcdf4", encoding={v: {"zlib": True, "complevel": 4} for v in sub.data_vars})
+                    keep = ("dtype", "scale_factor", "add_offset", "_FillValue")
+                    enc = {v: {**{k: sub[v].encoding[k] for k in keep if k in sub[v].encoding}, "zlib": True, "complevel": 4} for v in sub.data_vars}
+                    sub.to_netcdf(part, engine="netcdf4", encoding=enc)
                     size = part.stat().st_size
                     part.replace(target)
                 return "done", size
@@ -121,9 +125,9 @@ def main(argv: list[str] | None = None) -> int:
         elif not args.years:
             args.all_available = True
     except ValueError as exc:
-        print(f"参数错误：{exc}", file=sys.stderr)
-        return 1
+        p.error(str(exc))
 
+    output = args.output.expanduser().resolve()
     try:
         with requests.Session() as sess:
             root = fetch_catalog(sess, PRODUCT, args.retries, args.timeout)
@@ -156,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         print("没有匹配的可用日期。", file=sys.stderr)
         return 1
     if args.dry_run:
-        print(f"DRY-RUN 合计：{len(tasks)} 天（{tasks[0][0]}..{tasks[-1][0]}）| bbox={list(bbox)} | 输出目录={args.output}")
+        print(f"DRY-RUN 合计：{len(tasks)} 天（{tasks[0][0]}..{tasks[-1][0]}）| bbox={list(bbox)} | 输出目录={output}")
         return 1 if missing else 0
     for pkg in ("numpy", "xarray", "netCDF4"):
         if importlib.util.find_spec(pkg) is None:
@@ -167,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for stamp, url_path in tqdm(tasks, desc="CCI SSS", unit="day", disable=None):
             try:
-                st, nb = download_day(url_path, args.output / str(stamp.year) / Path(url_path).name, bbox, args.overwrite, args.retries)
+                st, nb = download_day(url_path, output / str(stamp.year) / Path(url_path).name, bbox, args.overwrite, args.retries)
                 counts[st] += 1
                 total_bytes += nb
             except Exception as exc:

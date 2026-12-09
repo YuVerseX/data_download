@@ -29,5 +29,5 @@ python download_mur_sst.py --start-date 2024-01-01 --end-date 2024-01-31 -o data
 ## 数据说明、恢复与替代方案
 
 - `analysed_sst` 为基础海表温度（`SSTfnd`，单位 K）；按整数底层读取时需应用 `scale_factor`、`add_offset` 与缺测值。
-- 下载写入 `.part` 后经 `h5py` 检查变量、坐标维度和网格大小后原子替换，重跑自动跳过已完成日期；遇到 HTTP 401/403 立即中止剩余任务。退出码：`0` 成功，`1` 失败，`130` 中断。
+- 下载写入 `.part` 后经 `h5py` 检查变量、坐标维度和网格大小后原子替换，重跑自动跳过已完成日期；遇到 HTTP 401/403 立即中止剩余任务。退出码：`0` 成功，`1` 失败，`2` 参数错误，`130` 中断。
 - 官方替代：可使用 NASA `earthaccess` 或 AWS Open Data 上的 MUR Zarr 镜像直接按区域切片读取。

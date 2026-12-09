@@ -87,17 +87,21 @@ def download_one(session: requests.Session, year: int, out_dir: Path, overwrite:
             print(f"{label} [SKIP] {name} ({fmt_bytes(size)})")
             return "exists"
         raise RuntimeError(f"{name} 已存在但大小不符（本地 {size} / 远端 {remote_size}），请加 --overwrite 重下")
-    if overwrite:
-        part.unlink(missing_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     offset = part.stat().st_size if part.exists() else 0
     if offset > remote_size:
-        raise RuntimeError(f"{part.name} 超过远端大小（{offset} > {remote_size}），请加 --overwrite 重下")
+        if overwrite:
+            part.unlink(missing_ok=True)
+            offset = 0
+        else:
+            raise RuntimeError(f"{part.name} 超过远端大小（{offset} > {remote_size}），请加 --overwrite 重下")
     print(f"{label} [GET]  {name} ({fmt_bytes(remote_size)}" + (f"，续传自 {fmt_bytes(offset)}" if offset else "") + ")")
 
+    part.open("ab").close()
     consecutive = 0
     with tqdm(total=remote_size, initial=offset, unit="B", unit_scale=True, unit_divisor=1024,
-              desc=label, disable=None) as pbar, part.open("ab") as fh:
+              desc=label, disable=None) as pbar, part.open("r+b") as fh:
+        fh.seek(0, os.SEEK_END)
         while offset < remote_size:
             headers = {"Range": f"bytes={offset}-", **({"If-Range": etag} if etag else {})} if offset > 0 else {}
             err = ""
@@ -106,7 +110,14 @@ def download_one(session: requests.Session, year: int, out_dir: Path, overwrite:
                     if resp.status_code in FATAL_HTTP:
                         raise ValueError(f"HTTP {resp.status_code} {resp.reason}")
                     resp.raise_for_status()
-                    validate_range(resp, offset, remote_size)
+                    if offset > 0 and resp.status_code == 200 and overwrite:
+                        tqdm.write(f"{label} 远端文件已变更或不支持续传（HTTP 200），--overwrite 从零重下", file=sys.stderr)
+                        fh.seek(0)
+                        fh.truncate(0)
+                        offset = 0
+                        pbar.reset(total=remote_size)
+                    else:
+                        validate_range(resp, offset, remote_size)
                     for chunk in resp.iter_content(CHUNK_SIZE):
                         if chunk:
                             fh.write(chunk)
@@ -123,7 +134,7 @@ def download_one(session: requests.Session, year: int, out_dir: Path, overwrite:
             if consecutive >= RETRIES:
                 raise RuntimeError(f"连续 {RETRIES} 次无进展（{err or '连接中断'}），已保留 {fmt_bytes(offset)}")
             delay = min(2 ** consecutive, 30) + random.uniform(0, 1)
-            print(f"{label} {err or '连接中断'}，已就绪 {fmt_bytes(offset)}，{delay:.0f}s 后重试", file=sys.stderr)
+            tqdm.write(f"{label} {err or '连接中断'}，已就绪 {fmt_bytes(offset)}，{delay:.0f}s 后重试", file=sys.stderr)
             time.sleep(delay)
 
     if part.stat().st_size != remote_size:
@@ -133,7 +144,7 @@ def download_one(session: requests.Session, year: int, out_dir: Path, overwrite:
     return "done"
 
 
-def show_plan(session: requests.Session, years: list[int], out_dir: Path) -> int:
+def show_plan(session: requests.Session, years: list[int], out_dir: Path, overwrite: bool = False) -> int:
     print(f"目标目录：{out_dir} | 年份数：{len(years)}\n{'年份':<6}{'远端大小':>12}  本地状态")
     pending = failures = 0
     for year in years:
@@ -145,16 +156,17 @@ def show_plan(session: requests.Session, years: list[int], out_dir: Path) -> int
             print(f"{year:<6}{'-':>12}  查询失败：{exc}")
             failures += 1
             continue
-        if target.exists():
+        part_size = part.stat().st_size if part.exists() else 0
+        if target.exists() and not overwrite:
             size = target.stat().st_size
             state = "已完整" if size == remote_size else f"大小不符（本地 {size} B）"
-            pending += 0 if size == remote_size else remote_size
-        elif part.exists():
-            done = part.stat().st_size
-            rem = max(0, remote_size - done)
-            state, pending = f"已下 {fmt_bytes(done)}，待下 {fmt_bytes(rem)}", pending + rem
+            pending += 0 if size == remote_size else (remote_size - part_size if 0 < part_size <= remote_size else remote_size)
+        elif 0 < part_size <= remote_size:
+            rem = remote_size - part_size
+            prefix = "覆盖续传，" if target.exists() and overwrite else ""
+            state, pending = f"{prefix}已下 {fmt_bytes(part_size)}，待下 {fmt_bytes(rem)}", pending + rem
         else:
-            state, pending = "未开始", pending + remote_size
+            state, pending = ("待覆盖重下" if target.exists() and overwrite else "未开始"), pending + remote_size
         print(f"{year:<6}{fmt_bytes(remote_size):>12}  {state}")
     probe = out_dir
     while not probe.exists() and probe.parent != probe:
@@ -166,17 +178,17 @@ def show_plan(session: requests.Session, years: list[int], out_dir: Path) -> int
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="下载 SCSORA 逐日再分析年度 NetCDF 原件。")
     p.add_argument("years", type=parse_years, help="年份或区间，如 2001 / 2001-2005 / 2001,2003-2005")
-    p.add_argument("-o", "--output", type=Path, default=Path("data/scsora"), help="输出目录（默认 data/scsora）")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/scsora"), help="输出目录（默认 data/scsora）")
     p.add_argument("-n", "--dry-run", action="store_true", help="仅 HEAD 查询远端大小与本地状态，不创建目录或下载")
-    p.add_argument("--overwrite", action="store_true", help="清理残留 .part 并重新下载完整后替换已有文件")
+    p.add_argument("--overwrite", action="store_true", help="忽略已有正式文件并在下载完成后原子替换（保留有效 .part 续传，超长或远端变更时重下）")
     p.add_argument("--stop-on-error", action="store_true", help="任一年份失败后立即停止")
     args = p.parse_args(argv)
     out_dir = args.output.expanduser().resolve()
     try:
         with requests.Session() as session:
-            session.headers["User-Agent"] = "SCSORA-downloader/2.0"
+            session.headers.update({"User-Agent": "SCSORA-downloader/2.0", "Accept-Encoding": "identity"})
             if args.dry_run:
-                return show_plan(session, args.years, out_dir)
+                return show_plan(session, args.years, out_dir, args.overwrite)
             done = skipped = failed = 0
             for idx, year in enumerate(args.years, start=1):
                 label = f"[{idx}/{len(args.years)}]"

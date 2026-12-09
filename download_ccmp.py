@@ -32,6 +32,8 @@ def validate_bbox(b: list[float]) -> tuple[float, float, float, float]:
 
 
 def resolve_days(years_str: str | None, start_date: str | None, end_date: str | None) -> list[dt.date]:
+    today = dt.date.today()
+    yesterday = today - dt.timedelta(days=1)
     if start_date or end_date:
         if years_str or not (start_date and end_date):
             raise ValueError("--start-date 与 --end-date 须成对使用且不能与年份同用")
@@ -42,10 +44,13 @@ def resolve_days(years_str: str | None, start_date: str | None, end_date: str | 
             if not (m := re.fullmatch(r"\s*(\d{4})(?:\s*-\s*(\d{4}))?\s*", part)):
                 raise ValueError("年份格式应为 YYYY、YYYY-YYYY 或 YYYY,YYYY")
             a, b = int(m[1]), int(m[2] or m[1])
-            ranges.append((dt.date(a, 1, 1), dt.date(b, 12, 31)))
+            if a > b or a < 1993 or b > today.year:
+                raise ValueError(f"年份无效：{part.strip()!r}（须有序且在 1993-{today.year} 内）")
+            end = min(dt.date(b, 12, 31), yesterday) if b == today.year else dt.date(b, 12, 31)
+            ranges.append((dt.date(a, 1, 1), end))
     else:
         raise ValueError("请指定年份（如 2023 或 2020-2023）或 --start-date/--end-date")
-    today, days = dt.date.today(), set()
+    days = set()
     for start, end in ranges:
         if start > end or start < dt.date(1993, 1, 1) or end >= today:
             raise ValueError("日期范围无效、早于 1993-01-01 或包含今天及未来日期")
@@ -95,24 +100,30 @@ def daily_mean(ds):
 
 
 def save_nc(ds, target: Path) -> int:
+    keep = ("dtype", "scale_factor", "add_offset", "_FillValue")
+    for var in ds.variables.values():
+        var.attrs.pop("_ChunkSizes", None)
+        for k in ("chunksizes", "preferred_chunks", "original_shape", "source"):
+            var.encoding.pop(k, None)
+    enc = {v: {**{k: ds[v].encoding[k] for k in keep if k in ds[v].encoding}, "zlib": True, "complevel": 4} for v in ds.data_vars}
     with tempfile.TemporaryDirectory(prefix=".ccmp-", dir=target.parent) as tmp:
         part = Path(tmp) / f"{target.name}.part"
-        ds.to_netcdf(part, engine="netcdf4", encoding={v: {"zlib": True, "complevel": 4} for v in ds.data_vars})
+        ds.to_netcdf(part, engine="netcdf4", encoding=enc)
         size = part.stat().st_size
         part.replace(target)
         return size
 
 
-def process_day(day: dt.date, url: str, args: argparse.Namespace, bbox: tuple[float, float, float, float], stop: threading.Event) -> tuple[str, int]:
-    import xarray as xr
+def process_day(day: dt.date, url: str, args: argparse.Namespace, output: Path, bbox: tuple[float, float, float, float], stop: threading.Event) -> tuple[str, int]:
+    import numpy as np, xarray as xr
     if stop.is_set():
         return "aborted", 0
-    p6, pd = args.output / f"ccmp_v3.1_{day:%Y%m%d}_6hourly.nc", args.output / f"ccmp_v3.1_{day:%Y%m%d}_daily.nc"
+    p6, pd = output / f"ccmp_v3.1_{day:%Y%m%d}_6hourly.nc", output / f"ccmp_v3.1_{day:%Y%m%d}_daily.nc"
     have_6h = not args.overwrite and p6.exists() and verify_nc(p6, VARIABLES)
     have_d = (not args.daily_mean) or (not args.overwrite and pd.exists() and verify_nc(pd, DAILY_VARS))
     if have_6h and have_d:
         return "skipped", 0
-    args.output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     if have_6h and args.daily_mean and not have_d:
         with _NC_LOCK:
             with xr.open_dataset(p6) as sub:
@@ -123,7 +134,7 @@ def process_day(day: dt.date, url: str, args: argparse.Namespace, bbox: tuple[fl
         if stop.is_set():
             return "aborted", 0
         try:
-            with tempfile.TemporaryDirectory(prefix=".ccmp-", dir=args.output) as tmp:
+            with tempfile.TemporaryDirectory(prefix=".ccmp-", dir=output) as tmp:
                 raw_nc = Path(tmp) / url.rsplit("/", 1)[1]
                 with sess.get(url, stream=True, timeout=args.timeout) as r:
                     if r.status_code in (400, 401, 403, 404):
@@ -138,21 +149,30 @@ def process_day(day: dt.date, url: str, args: argparse.Namespace, bbox: tuple[fl
                 with _NC_LOCK:
                     with xr.open_dataset(raw_nc) as ds:
                         if w < 0:
-                            ds = ds.assign_coords(longitude=(((ds["longitude"] + 180) % 360) - 180) if e <= 180 else ((ds["longitude"] - w) % 360) + w).sortby("longitude")
-                        sub = ds[list(VARIABLES)].sel(longitude=slice(w, e), latitude=slice(s, n)).load()
+                            lon64 = ds["longitude"].values.astype(np.float64, copy=False)
+                            if e <= 180:
+                                new_lon = ((lon64 + 180.0) % 360.0) - 180.0
+                                new_lon = np.where(new_lon >= 180.0, -180.0, new_lon)
+                            else:
+                                new_lon = ((lon64 - w) % 360.0) + w
+                                new_lon = np.where(new_lon >= w + 360.0, w, new_lon)
+                            ds = ds.assign_coords(longitude=(ds["longitude"].dims, new_lon, dict(ds["longitude"].attrs))).sortby("longitude")
+                        lat_v = ds["latitude"].values
+                        lat_slice = slice(s, n) if lat_v[0] < lat_v[-1] else slice(n, s)
+                        sub = ds[list(VARIABLES)].sel(longitude=slice(w, e), latitude=lat_slice).load()
                         if sub["uwnd"].size == 0:
                             raise ValueError(f"裁剪结果为空（bbox={bbox}）")
                         saved = save_nc(sub, p6) + (save_nc(daily_mean(sub), pd) if args.daily_mean else 0)
                     if args.keep_global:
-                        (args.output / "raw").mkdir(parents=True, exist_ok=True)
-                        raw_nc.replace(args.output / "raw" / raw_nc.name)
+                        (output / "raw").mkdir(parents=True, exist_ok=True)
+                        raw_nc.replace(output / "raw" / raw_nc.name)
                 return "done", saved
         except ValueError:
             raise
         except Exception as exc:
             last_err = str(exc)
         if i < args.retries and not stop.is_set():
-            time.sleep(min(20, 2 ** i) + random.uniform(0, 0.5))
+            stop.wait(min(20, 2 ** i) + random.uniform(0, 0.5))
     raise RuntimeError(last_err)
 
 
@@ -175,10 +195,12 @@ def main(argv: list[str] | None = None) -> int:
         bbox, days = validate_bbox(args.bbox), resolve_days(args.years, args.start_date, args.end_date)
         if args.retries < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
             raise ValueError("--retries 须 >= 1，--timeout 须 > 0")
+        if not 1 <= args.jobs <= 8:
+            raise ValueError("--jobs 须在 1-8 之间")
     except ValueError as exc:
-        print(f"参数错误：{exc}", file=sys.stderr)
-        return 1
+        p.error(str(exc))
 
+    output = args.output.expanduser().resolve()
     files: dict[dt.date, str] = {}
     try:
         with requests.Session() as s_cat:
@@ -196,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         print("请求的日期在 RSS 源站均无可用文件。", file=sys.stderr)
         return 1
     if args.dry_run:
-        print(f"DRY-RUN 合计：{len(avail)}/{len(days)} 天可用 | bbox={list(bbox)} | daily_mean={args.daily_mean} | 输出目录={args.output}")
+        print(f"DRY-RUN 合计：{len(avail)}/{len(days)} 天可用 | bbox={list(bbox)} | daily_mean={args.daily_mean} | 输出目录={output}")
         return 1 if missing else 0
     for pkg in ("numpy", "xarray", "netCDF4"):
         if importlib.util.find_spec(pkg) is None:
@@ -204,9 +226,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     stop, counts, total_bytes, aborted = threading.Event(), {"done": 0, "skipped": 0, "failed": 0, "aborted": 0}, 0, False
-    ex = futures.ThreadPoolExecutor(max_workers=max(1, min(8, args.jobs)))
+    ex = futures.ThreadPoolExecutor(max_workers=args.jobs)
+    fmap: dict[futures.Future[tuple[str, int]], dt.date] = {}
     try:
-        fmap = {ex.submit(process_day, d, files[d], args, bbox, stop): d for d in avail}
+        fmap = {ex.submit(process_day, d, files[d], args, output, bbox, stop): d for d in avail}
         for fut in tqdm(futures.as_completed(fmap), total=len(fmap), desc="CCMP", unit="day", disable=None):
             try:
                 st, nb = fut.result()
@@ -221,11 +244,22 @@ def main(argv: list[str] | None = None) -> int:
         print("\n已中断，重跑可续传。", file=sys.stderr)
         return 130
     finally:
-        ex.shutdown(wait=not aborted, cancel_futures=aborted)
-        with _SESS_LOCK:
-            for s in _SESSIONS:
-                s.close()
-            _SESSIONS.clear()
+        still: set[futures.Future[tuple[str, int]]] = set()
+        if aborted:
+            stop.set()
+            for fut in fmap:
+                fut.cancel()
+            running = [fut for fut in fmap if not fut.done()]
+            if running:
+                _, still = futures.wait(running, timeout=5.0)
+            ex.shutdown(wait=not still, cancel_futures=True)
+        else:
+            ex.shutdown(wait=True)
+        if not still:
+            with _SESS_LOCK:
+                for s in _SESSIONS:
+                    s.close()
+                _SESSIONS.clear()
     print(f"完成：{counts}，缺失 {len(missing)} 天，已保存 {total_bytes / 1e6:.1f} MB")
     return 1 if (counts["failed"] or missing) else 0
 

@@ -20,10 +20,10 @@ python download_gdp_drifters.py 2023-2024 --dataset 6hour --all-drifters -o data
 
 ## 清洗与恢复
 
-- 默认区域 `--bbox 137 160 23 41`（`W E S N`），默认输出 `data/gdp_drifters`，文件命名 `GDP_<hourly|6hour>_<YYYY>.parquet`。
+- 默认区域 `--bbox 137 160 23 41`（`W E S N`，经度跨日界线 `E > 180` 时自动拆分为两段 ERDDAP 查询合并并按 `ID + time` 去重），默认输出 `data/gdp_drifters`，文件命名 `GDP_<hourly|6hour>_<YYYY>.parquet`。
 - 清洗规则：固定 `ID`/`WMO`/`typebuoy` 为字符串列避免跨月类型冲突；清除 `-999999` 等填充值；按表头单位统一将 `sst` 转为 `degree_C` 并过滤物理越界值（`sst` 保留 `[-5, 45] °C`，`err_sst` 保留 `[0, 20]`，`ve`/`vn` 保留 `[-10, 10] m/s`）。
-- 水帆判断：根据 `drogue_lost_date` 计算布尔列 `drogue_status`，默认仅保留带水帆样本（`--all-drifters` 保留全部）；无法解析的异常日期字符串会告警并保守标记为 `False`。
-- 按年写 `.part` 原子落盘，重跑自动跳过已有非空年份，`--overwrite` 强制重下。
+- 水帆判断：根据 `drogue_lost_date` 计算布尔列 `drogue_status`，默认仅保留带水帆样本（`--all-drifters` 保留全部）；ERDDAP 缺失值视为仍在位（`True`），零值/`1970-01-01T00:00:00Z`（官方定义为状态不确定）及无法解析的异常日期统一置 `NaT` 并保守标记为 `False`。
+- 按年写 `.part` 原子落盘，重跑自动跳过已有非空年份，`--overwrite` 强制重下，`--stop-on-error` 可在任一年份失败时立即停止。
 
 ## 替代方案与来源
 

@@ -42,12 +42,12 @@ python download_cci_sss.py --start-date 2020-01-01 --end-date 2020-01-05 -o data
 
 所有脚本遵循以下共用规则，单产品文档仅补充各自特有参数：
 
-- **区域范围 `--bbox W E S N`**：空格分隔 4 个浮点数，统一校验 `-180 <= W < E <= 360` 且 `-90 <= S < N <= 90`。其中 `download_mur_sst.py`、`download_acspo_l3s.py`、`download_cci_sss.py` 的 OPeNDAP 经度轴为 `[-180, 180]`，单段服务端裁剪不支持 `E > 180`；`download_scsora.py` 下载整年原件，不提供 `--bbox`。
-- **输出目录 `-o/--output`**：默认写入 `data/<dataset>`（CMEMS 及 PO.DAAC/RSS/CEDA 脚本同时兼容 `--output-dir`）。更换区域、变量、深度或模式时请使用独立目录，避免与已有文件混用。
-- **并发参数 `-j/--jobs`**：支持并发下载的脚本统一使用 `-j/--jobs` 控制线程数（范围见下文并发对照表）。
+- **区域范围 `--bbox W E S N`**：空格分隔 4 个浮点数，统一校验 `-180 <= W < E <= 360`、`E - W <= 360` 且 `-90 <= S < N <= 90`。其中 `download_mur_sst.py`、`download_acspo_l3s.py`、`download_cci_sss.py` 的 OPeNDAP 经度轴为 `[-180, 180]`，单段服务端裁剪不支持 `E > 180`；`download_gdp_drifters.py` 跨日界线时自动拆分为两段 ERDDAP 查询合并；`download_scsora.py` 下载整年原件，不提供 `--bbox`。
+- **输出目录 `-o/--output`**：所有脚本均兼容 `--output-dir` 并支持 `~` 路径展开，默认写入 `data/<dataset>`。更换区域、变量、深度或模式时请使用独立目录，避免与已有文件混用。
+- **并发参数 `-j/--jobs`**：支持并发下载的脚本统一使用 `-j/--jobs` 控制线程数（范围见下文并发对照表，越界报参数错误）。
 - **跳过与覆盖 `--overwrite`**：重跑同一命令时自动校验并跳过已有有效文件；传入 `--overwrite` 强制重下并覆盖。
 - **预检查 `-n/--dry-run`**：仅输出任务计划或体积估算，不下载数据正文，且**不创建输出目录**。
-- **退出码**：`0` 全部成功，`1` 参数错误、认证失败、下载失败或源站缺日，`130` 用户 `Ctrl+C` 中断。
+- **退出码**：`0` 全部成功，`1` 认证失败、下载失败、缺依赖或源站缺日，`2` 参数错误，`130` 用户 `Ctrl+C` 中断。
 - **原子落盘与单实例**：下载均先写入同卷临时文件（`.part` 或同目录临时子目录），校验通过后原子替换正式文件。**同一输出目录同一时间仅运行一个实例**，避免临时文件与目标文件竞争。
 - **代理配置**：统一读取标准环境变量 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`（无单独的 `--proxy` 参数）。PowerShell 示例：
 
@@ -106,6 +106,6 @@ $env:NO_PROXY = '*'
 | `download_ccmp.py` | `-j/--jobs`（1–8，默认 4） | **先下全球 6h 日文件**，本地裁剪后清理（`--keep-global` 可保留） | 校验后跳过；缺日均时直接复用已有区域 6h 文件 |
 | `download_cci_sss.py` | 串行（按日） | CEDA OPeNDAP 服务端裁剪 | 校验 8 变量非空后跳过；缺日告警并继续 |
 | `download_era5.py` | 串行（按月） | CDS 服务端按 bbox/变量裁剪 | 校验 NetCDF/ZIP 文件头后跳过 |
-| `download_argo.py` | `-j/--jobs`（1–16，默认 4） | 按匹配剖面拉取单个 `.nc`（另需下载全局索引） | 校验 NetCDF/HDF5 魔数跳过；失败项记入 `failed.txt` |
-| `download_gdp_drifters.py` | 串行（按月查询、按年合并） | ERDDAP TableDAP 服务端时空筛选，按年存 Parquet | 校验已有年度 Parquet 非空可读后跳过 |
+| `download_argo.py` | `-j/--jobs`（1–16，默认 4） | 按匹配剖面拉取单个 `.nc`（另需下载全局索引） | 校验 `Content-Length`、gzip 完整性与 NetCDF/HDF5 魔数；失败项记入 `failed.txt` |
+| `download_gdp_drifters.py` | 串行（按月查询、按年合并） | ERDDAP TableDAP 服务端时空筛选（跨日界线自动两段查询），按年存 Parquet | 校验已有年度 Parquet 非空可读后跳过 |
 | `download_scsora.py` | 串行（按年） | **整年原件（约 172 GiB/年）**，无区域裁剪 | 保留 `.part` 并按 `Range` + `ETag` 断点续传 |

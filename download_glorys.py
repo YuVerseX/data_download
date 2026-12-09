@@ -91,11 +91,11 @@ def run(args) -> int:
             print(f"{prefix}: 已存在，跳过 ({filename})", flush=True)
             skipped += 1
             continue
-        req = dict(dataset_id=DATASET_ID, dataset_version=args.dataset_version, variables=args.variables,
+        req = dict(dataset_id=DATASET_ID, dataset_version=args.dataset_version, variables=list(dict.fromkeys(args.variables)),
                    minimum_longitude=w, maximum_longitude=e, minimum_latitude=s, maximum_latitude=n,
                    minimum_depth=args.min_depth, maximum_depth=args.max_depth,
                    start_datetime=f"{start}T00:00:00", end_datetime=f"{end}T23:59:59",
-                   netcdf_compression_level=args.compression)
+                   coordinates_selection_method="inside", netcdf_compression_level=args.compression)
         ok = False
         for attempt in range(1, args.retries + 1):
             temp = output / f".{target.stem}.part.nc"
@@ -135,8 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     w, e, s, n = args.bbox
-    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
-        p.error("bbox 要求 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and (e - w) <= 360 and -90 <= s < n <= 90):
+        p.error("bbox 要求 -180 <= W < E <= 360、E - W <= 360 且 -90 <= S < N <= 90")
     if any(v is not None and not math.isfinite(v) for v in (args.min_depth, args.max_depth)):
         p.error("深度参数必须为有限数值")
     if args.min_depth is not None and args.max_depth is not None and args.min_depth > args.max_depth:
