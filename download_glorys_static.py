@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""使用 Copernicus Marine Toolbox 下载 GLORYS12V1 静态网格（bathy、coords、mdt）。"""
+from __future__ import annotations
+
+import argparse, logging, math, re, sys, time
+from pathlib import Path
+
+DATASET_ID = "cmems_mod_glo_phy_my_0.083deg_static"
+DEFAULT_BBOX = (105.0, 125.0, 0.0, 25.0)
+PARTS = {"bathy": ("deptho", "deptho_lev", "mask"), "coords": ("e1t", "e2t", "e3t"), "mdt": ("mdt",)}
+_SECRET_RE = re.compile(r"(?i)((?:token|key|password|secret|signature|authorization)[=:]\s*(?:bearer\s+|basic\s+)?|bearer\s+)[^\s&'\";]+")
+
+
+def mask_error(exc: BaseException) -> str:
+    msg = _SECRET_RE.sub(r"\1***", str(exc)).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def fmt_mb(val: float | None) -> str:
+    return "未知" if val is None or not math.isfinite(float(val)) else f"{float(val):.2f} MB"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="下载 GLORYS12V1 区域静态网格（bathy、coords、mdt），保留 50 层。")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/glorys_static"), help="输出目录，默认 data/glorys_static")
+    p.add_argument("--bbox", type=float, nargs=4, metavar=("W", "E", "S", "N"), default=list(DEFAULT_BBOX), help="区域 W E S N，默认 105 125 0 25")
+    p.add_argument("--dataset-version", default=None, help="可选：固定 CMEMS 数据集版本（默认最新）")
+    p.add_argument("--compression", type=int, choices=range(10), default=1, metavar="0-9", help="压缩级别，默认 1")
+    p.add_argument("--retries", type=int, default=3, help="单文件最大尝试次数，默认 3")
+    p.add_argument("-n", "--dry-run", action="store_true", help="仅联网查询估算，不下载、不建目录")
+    p.add_argument("--overwrite", action="store_true", help="覆盖已有非空文件")
+    p.add_argument("--no-progress", action="store_true", help="关闭进度条")
+    return p
+
+
+def run(args) -> int:
+    import copernicusmarine as cm
+
+    logging.getLogger("copernicusmarine").setLevel(logging.WARNING)
+    output = args.output.expanduser().resolve()
+    w, e, s, n = args.bbox
+    print(f"数据集: {DATASET_ID} | 区域: {w} {e} {s} {n} | 输出: {output}", flush=True)
+    if not args.dry_run:
+        output.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    hide_bar = args.no_progress or not sys.stderr.isatty()
+    for part, variables in PARTS.items():
+        target = output / f"GLORYS12V1_static_{part}.nc"
+        if target.exists() and target.stat().st_size > 0 and not args.overwrite:
+            print(f"[{part}] 已存在，跳过 ({target.name})", flush=True)
+            continue
+        req = dict(dataset_id=DATASET_ID, dataset_version=args.dataset_version, dataset_part=part,
+                   variables=list(variables), minimum_longitude=w, maximum_longitude=e,
+                   minimum_latitude=s, maximum_latitude=n, coordinates_selection_method="inside",
+                   netcdf_compression_level=args.compression)
+        ok = False
+        for attempt in range(1, args.retries + 1):
+            temp = output / f".{target.stem}.part.nc"
+            try:
+                if not args.dry_run:
+                    print(f"[{part}] 下载 {target.name}（第 {attempt}/{args.retries} 次）", flush=True)
+                resp = (cm.subset(**req, dry_run=True, disable_progress_bar=True) if args.dry_run else
+                        cm.subset(**req, output_directory=str(output), output_filename=temp.name, overwrite=True, disable_progress_bar=hide_bar))
+                st = str(getattr(resp.status, "value", resp.status))
+                if st not in (("000", "001") if args.dry_run else ("000",)):
+                    raise RuntimeError(f"CMEMS 返回状态 {st}: {getattr(resp, 'message', '')}")
+                if args.dry_run:
+                    print(f"[{part}] 估算文件 {fmt_mb(getattr(resp, 'file_size', None))}, 传输 {fmt_mb(getattr(resp, 'data_transfer_size', None))}", flush=True)
+                else:
+                    if not temp.exists() or temp.stat().st_size == 0:
+                        raise RuntimeError(f"临时文件缺失或为空: {temp.name}")
+                    temp.replace(target)
+                    print(f"[{part}] 完成 {target.name} ({target.stat().st_size / 1048576:.2f} MiB)", flush=True)
+                ok = True
+                break
+            except Exception as exc:
+                print(f"[{part}] 第 {attempt}/{args.retries} 次失败: {mask_error(exc)}", file=sys.stderr, flush=True)
+                if attempt < args.retries:
+                    time.sleep(min(2 ** attempt, 30))
+            finally:
+                if not args.dry_run and temp.exists():
+                    temp.unlink(missing_ok=True)
+        failed += int(not ok)
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = build_parser()
+    args = p.parse_args(argv)
+    w, e, s, n = args.bbox
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
+        p.error("bbox 要求 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if args.retries < 1:
+        p.error("--retries 必须 >= 1")
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        print("\n已中断。", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"运行失败: {mask_error(exc)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

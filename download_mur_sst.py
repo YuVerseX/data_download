@@ -1,622 +1,260 @@
 #!/usr/bin/env python3
-"""下载 GHRSST MUR L4 海表温度（MUR-JPL-L4-GLOB-v4.1）的区域子集。
-
-走 OPeNDAP 服务端裁剪，只取指定 bbox 的格点。需要 Earthdata Login 的 Bearer token。
-"""
-
+"""通过 NASA CMR 与 OPeNDAP（DAP4）服务端裁剪下载 GHRSST MUR L4 海表温度（v4.1）。"""
 from __future__ import annotations
 
-import argparse
-import base64
-import calendar
-import concurrent.futures as futures
-import datetime as dt
-import http.client
-import json
-import os
-import random
-import shutil
-import sys
-import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from dataclasses import dataclass, field
+import argparse, base64, concurrent.futures as futures, datetime as dt, importlib.util, json, math, os, random, re, sys, threading, time, urllib.parse
 from pathlib import Path
 
+import requests
 from tqdm import tqdm
 
-
-COLLECTION = "C1996881146-POCLOUD"
-GRANULE = "{:%Y%m%d}090000-JPL-L4_GHRSST-SSTfnd-MUR-GLOB-v02.0-fv04.1"
-OPENDAP = f"https://opendap.earthdata.nasa.gov/collections/{COLLECTION}/granules"
-
-FIRST_DAY = dt.date(2002, 6, 1)     # 数据集首日，实测 2002-06-01 至今逐日连续无缺
-GRID_ANCHOR = dt.date(2020, 1, 1)   # 网格校验固定用这天，与用户选的日期无关
-
-# 网格常量，2026-09-07 实测：lat 17999 点 -89.99..89.99，lon 36000 点 -179.99..180.00
-LAT0, LON0, STEP = -89.99, -179.99, 0.01
-NLAT, NLON = 17999, 36000
-
-DEFAULT_BBOX = (105.0, 0.0, 125.0, 25.0)                    # 南海
+COLLECTION, SHORT_NAME = "C1996881146-POCLOUD", "MUR-JPL-L4-GLOB-v4.1"
+CMR_URL = "https://cmr.earthdata.nasa.gov/search/granules.json"
+OPENDAP_BASE = f"https://opendap.earthdata.nasa.gov/collections/{COLLECTION}/granules"
+DEFAULT_TOKEN = Path.home() / ".edl_token"
 DEFAULT_VARS = ("analysed_sst", "analysis_error", "mask")
-DEFAULT_TOKEN_FILE = Path.home() / ".edl_token"
-
-EST_PER_DAY = 4.3 * 1024**2         # 单日体积估算，仅用于 --dry-run 的规模预估
-
-USER_AGENT = "MUR-SST-downloader/1.0"
-CHUNK_SIZE = 256 * 1024
-RETRIES = 5
-MAX_BACKOFF = 30
-TIMEOUT = 30                        # 正常 6～7 秒就回来，卡住没必要等太久
-MAX_JOBS = 8
-FATAL_HTTP = frozenset({400, 401, 403, 405, 410, 416, 451})
-
-_print_lock = threading.Lock()
+LAT0, LON0, STEP, NLAT, NLON = -89.99, -179.99, 0.01, 17999, 36000
+_H5_LOCK, _SESS_LOCK, _LOCAL = threading.Lock(), threading.Lock(), threading.local()
+_SESSIONS: list[requests.Session] = []
 
 
-def log(message: str) -> None:
-    with _print_lock:
-        print(message, file=sys.stderr, flush=True)
+def mask(err: object) -> str:
+    return re.sub(r"(?i)(Bearer\s+|Authorization['\"]?\s*[:=]\s*['\"]?\S+\s*)\S+", r"\1***", str(err))
 
 
-def out(message: str) -> None:
-    with _print_lock:
-        print(message, flush=True)
+def get_session(token: str) -> requests.Session:
+    if (s := getattr(_LOCAL, "s", None)) is None:
+        s = requests.Session()
+        s.headers.update({"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"})
+        _LOCAL.s = s
+        with _SESS_LOCK:
+            _SESSIONS.append(s)
+    return s
 
 
-def format_bytes(value: float) -> str:
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if abs(value) < 1024:
-            return f"{value:.2f} {unit}"
-        value /= 1024
-    return f"{value:.2f} TiB"
+def validate_bbox(b: list[float]) -> tuple[tuple[float, float, float, float], tuple[int, int, int, int]]:
+    w, e, s, n = b
+    if not all(math.isfinite(v) for v in b) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
+        raise ValueError("bbox 须为 W E S N，满足 -180<=W<E<=360 且 -90<=S<N<=90")
+    if e > 180:
+        raise ValueError("MUR OPeNDAP 经度轴为 [-179.99, 180.00]，单段切片不支持 E > 180")
+    i0, i1 = max(0, round((s - LAT0) / STEP)), min(NLAT - 1, round((n - LAT0) / STEP))
+    j0, j1 = max(0, round((w - LON0) / STEP)), min(NLON - 1, round((e - LON0) / STEP))
+    if i0 > i1 or j0 > j1:
+        raise ValueError(f"bbox {b} 落在 MUR 网格之外")
+    return (w, e, s, n), (i0, i1, j0, j1)
 
 
-# --------------------------------------------------------------------------
-# 日期解析
-# --------------------------------------------------------------------------
+def resolve_ranges(years_str: str | None, start_date: str | None, end_date: str | None) -> list[tuple[dt.date, dt.date]]:
+    if start_date or end_date:
+        if years_str or not (start_date and end_date):
+            raise ValueError("--start-date 与 --end-date 须成对使用且不能与年份同用")
+        s, e = dt.date.fromisoformat(start_date), dt.date.fromisoformat(end_date)
+        if s > e or s < dt.date(2002, 6, 1):
+            raise ValueError("日期范围无效或早于 2002-06-01")
+        return [(s, e)]
+    if not years_str:
+        y = dt.date.today().year
+        return [(dt.date(y, 1, 1), dt.date(y, 12, 31))]
+    years: set[int] = set()
+    for part in years_str.split(","):
+        if not (m := re.fullmatch(r"\s*(\d{4})(?:\s*-\s*(\d{4}))?\s*", part)):
+            raise ValueError("年份格式应为 YYYY、YYYY-YYYY 或 YYYY,YYYY")
+        a, b = int(m[1]), int(m[2] or m[1])
+        if not 2002 <= a <= b <= 2100:
+            raise ValueError("年份需有序且 >= 2002")
+        years.update(range(a, b + 1))
+    return [(max(dt.date(y, 1, 1), dt.date(2002, 6, 1)), dt.date(y, 12, 31)) for y in sorted(years)]
 
-def _expand_point(text: str) -> tuple[dt.date, dt.date]:
-    """把 2026 / 202601 / 20260115 展开成 [起, 止] 闭区间。"""
-    if not text.isdigit() or len(text) not in (4, 6, 8):
-        raise argparse.ArgumentTypeError(
-            f"无法解析 {text!r}，粒度只能是年(4位)、年月(6位)或年月日(8位)")
-    year = int(text[:4])
-    if not 1900 <= year <= 2999:
-        raise argparse.ArgumentTypeError(f"年份 {year} 不合理")
-    if len(text) == 4:
-        return dt.date(year, 1, 1), dt.date(year, 12, 31)
-
-    month = int(text[4:6])
-    if not 1 <= month <= 12:
-        raise argparse.ArgumentTypeError(f"{text!r} 里的月份 {month:02d} 不存在")
-    last = calendar.monthrange(year, month)[1]
-    if len(text) == 6:
-        return dt.date(year, month, 1), dt.date(year, month, last)
-
-    day = int(text[6:8])
-    if not 1 <= day <= last:
-        raise argparse.ArgumentTypeError(f"{text!r} 里的日期不存在")
-    return dt.date(year, month, day), dt.date(year, month, day)
-
-
-def _parse_part(part: str) -> tuple[dt.date, dt.date]:
-    """解析单个片段。
-
-    连字符的含义由两侧位数决定，避免 2020-2024（年区间）和 2026-01（年月）混淆：
-      1 段            2026 / 202601 / 20260115
-      2 段且右边 2 位  2026-01              年月
-      2 段且右边 >2 位 2020-2024            区间
-      3 段            2026-01-15           年月日
-    """
-    segments = part.split("-")
-    if len(segments) == 1:
-        return _expand_point(segments[0])
-    if len(segments) == 3:
-        return _expand_point("".join(segments))
-    if len(segments) == 2:
-        left, right = segments
-        if len(right) == 2:                       # 2026-01
-            return _expand_point(left + right)
-        start = _expand_point(left)[0]            # 区间：左端取首日，右端取末日
-        end = _expand_point(right)[1]
-        if start > end:
-            raise argparse.ArgumentTypeError(f"区间反了：{part!r}")
-        return start, end
-    raise argparse.ArgumentTypeError(f"无法解析 {part!r}")
-
-
-def parse_dates(spec: str) -> list[dt.date]:
-    """解析年份/年月/日期及其区间与逗号组合，返回去重排序后的日期列表。"""
-    days: set[dt.date] = set()
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        start, end = _parse_part(part)
-        days.update(start + dt.timedelta(n) for n in range((end - start).days + 1))
-    if not days:
-        raise argparse.ArgumentTypeError("没有指定任何日期")
-    return sorted(days)
-
-
-def clip_dates(days: list[dt.date]) -> list[dt.date]:
-    """裁掉数据集范围外的日期。
-
-    晚于今天的静默裁掉——写"2026"自然会带上尚未发布的日期，不值得每次都提示；
-    只有裁完一天不剩时才说明原因。
-    """
-    today = dt.date.today()
-    early = [d for d in days if d < FIRST_DAY]
-    kept = [d for d in days if FIRST_DAY <= d <= today]
-    if early:
-        log(f"提示：{len(early)} 天早于数据集首日 {FIRST_DAY}，已跳过")
-    if not kept and len(early) < len(days):
-        log(f"提示：指定的日期都晚于今天（{today}），上游尚未发布")
-    return kept
-
-
-# --------------------------------------------------------------------------
-# 认证
-# --------------------------------------------------------------------------
 
 def load_token(explicit: Path | None) -> str:
-    if explicit is None:
-        if env := os.environ.get("EARTHDATA_TOKEN", "").strip():
-            return env
-        label, path = "默认路径", DEFAULT_TOKEN_FILE
-    else:
-        label, path = "--token-file", explicit
-
-    if not path.is_file():
-        raise RuntimeError(f"{label} {path} 不存在")
-    token = path.read_text(encoding="utf-8").strip()
+    if explicit is not None and not explicit.is_file():
+        raise RuntimeError(f"指定的 token 文件不存在：{explicit}")
+    env = "" if explicit else os.environ.get("EARTHDATA_TOKEN", "").strip()
+    path = explicit or DEFAULT_TOKEN
+    token = env or (path.read_text(encoding="utf-8").strip() if path.is_file() else "")
     if not token:
-        raise RuntimeError(f"{label} {path} 是空的")
+        raise RuntimeError(f"未找到有效 Earthdata token：{path}（或设置 EARTHDATA_TOKEN）")
+    try:
+        p = token.split(".")[1]
+        exp = dt.datetime.fromtimestamp(json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))["exp"], dt.timezone.utc)
+        if exp <= dt.datetime.now(dt.timezone.utc):
+            raise RuntimeError(f"Earthdata token 已于 {exp:%Y-%m-%d %H:%M} UTC 过期，请到 https://urs.earthdata.nasa.gov 重新生成")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
     return token
 
 
-def check_token(token: str) -> None:
-    """读 JWT 载荷里的 exp，只做 base64 解码、不验签。"""
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        expiry = dt.datetime.fromtimestamp(
-            json.loads(base64.urlsafe_b64decode(payload))["exp"], dt.timezone.utc)
-    except Exception:
-        log("提示：无法解析 token 的有效期，直接尝试使用")
-        return
-
-    now = dt.datetime.now(dt.timezone.utc)
-    if expiry <= now:
-        raise RuntimeError(
-            f"token 已于 {expiry:%Y-%m-%d %H:%M} UTC 过期，"
-            f"请到 https://urs.earthdata.nasa.gov 重新生成")
-    if (left := (expiry - now).days) <= 7:
-        log(f"警告：token 还有 {left} 天到期（{expiry:%Y-%m-%d}），记得及时更换")
-
-
-# --------------------------------------------------------------------------
-# 网格索引
-# --------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class Window:
-    i0: int
-    i1: int
-    j0: int
-    j1: int
-
-    @property
-    def shape(self) -> tuple[int, int]:
-        return self.i1 - self.i0 + 1, self.j1 - self.j0 + 1
+def search_granules(sess: requests.Session, s: dt.date, e: dt.date, retries: int, timeout: int) -> list[tuple[str, str]]:
+    out, s_str, e_str, page = {}, s.strftime("%Y%m%d"), e.strftime("%Y%m%d"), 1
+    while True:
+        params = {"collection_concept_id": COLLECTION, "temporal": f"{s}T00:00:00Z,{e}T23:59:59Z", "page_size": 500, "page_num": page}
+        for i in range(1, retries + 1):
+            try:
+                r = sess.get(CMR_URL, params=params, timeout=timeout)
+                if r.status_code in (400, 401, 403, 404):
+                    raise ValueError(f"CMR 查询失败：HTTP {r.status_code}")
+                r.raise_for_status()
+                entries = r.json().get("feed", {}).get("entry", [])
+                break
+            except ValueError:
+                raise
+            except Exception as exc:
+                if i == retries:
+                    raise RuntimeError(f"CMR 查询失败：{mask(exc)}") from exc
+                time.sleep(min(20, 2 ** i) + random.uniform(0, 0.5))
+        if not entries:
+            break
+        for ent in entries:
+            title = str(ent.get("title", ""))
+            if (m := re.match(r"(\d{8})", title)) and s_str <= m[1] <= e_str:
+                out[m[1]] = title
+        if len(entries) < 500:
+            break
+        page += 1
+    return sorted(out.items())
 
 
-def parse_bbox(text: str) -> tuple[float, float, float, float]:
-    parts = text.split(",")
-    if len(parts) != 4:
-        raise argparse.ArgumentTypeError("bbox 格式为 西,南,东,北，例如 105,0,125,25")
-    try:
-        west, south, east, north = (float(p) for p in parts)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"bbox 里有非数字：{text!r}") from None
-    if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
-        raise argparse.ArgumentTypeError(f"bbox 超出经纬度范围：{text!r}")
-    return west, south, east, north
-
-
-def bbox_to_window(bbox: tuple[float, float, float, float]) -> Window:
-    west, south, east, north = bbox
-    i0 = max(0, round((south - LAT0) / STEP))
-    i1 = min(NLAT - 1, round((north - LAT0) / STEP))
-    j0 = max(0, round((west - LON0) / STEP))
-    j1 = min(NLON - 1, round((east - LON0) / STEP))
-    if i0 > i1 or j0 > j1:
-        raise argparse.ArgumentTypeError("bbox 落在网格之外")
-    return Window(i0, i1, j0, j1)
-
-
-# --------------------------------------------------------------------------
-# HTTP
-# --------------------------------------------------------------------------
-
-class Fatal(RuntimeError):
-    """不该重试的错误，例如 token 失效。"""
-
-
-class Missing(RuntimeError):
-    """上游没有这一天。"""
-
-
-def backoff(attempt: int) -> float:
-    return min(2 ** attempt, MAX_BACKOFF) + random.uniform(0, 1)
-
-
-def request(url: str, token: str) -> urllib.request.Request:
-    return urllib.request.Request(url, headers={
-        "User-Agent": USER_AGENT,
-        "Accept-Encoding": "identity",
-        "Authorization": f"Bearer {token}",
-    })
-
-
-def classify(exc: urllib.error.HTTPError) -> str:
-    """把 HTTPError 归类成 致命 / 缺失 / 可重试。"""
-    if exc.code == 404:
-        raise Missing("上游尚未发布") from exc
-    if exc.code in (401, 403):
-        raise Fatal(f"认证失败（HTTP {exc.code}），请检查 token") from exc
-    if exc.code in FATAL_HTTP:
-        raise Fatal(f"HTTP {exc.code} {exc.reason}") from exc
-    return f"HTTP {exc.code} {exc.reason}"
-
-
-def read_url(url: str, token: str) -> bytes:
-    """带重试地取回整个响应体。"""
-    last = "未知错误"
-    for attempt in range(1, RETRIES + 1):
-        try:
-            with urllib.request.urlopen(request(url, token), timeout=TIMEOUT) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            last = classify(exc)
-        except (OSError, http.client.HTTPException) as exc:
-            last = str(exc) or exc.__class__.__name__
-        if attempt < RETRIES:
-            time.sleep(backoff(attempt))
-    raise RuntimeError(last)
-
-
-# --------------------------------------------------------------------------
-# 完整性校验
-# --------------------------------------------------------------------------
-
-def verify_nc4(path: Path, variables: tuple[str, ...],
-               window: Window | None = None) -> str | None:
-    """校验 nc4 是否完整可读。返回 None 表示通过，否则返回原因。
-
-    只看文件头魔数是挡不住截断的（实测截断到 99% 仍能通过魔数检查），
-    必须真的打开——HDF5 的 superblock 记录了文件应有长度。
-    """
+def verify_nc4(path: Path, variables: tuple[str, ...], win: tuple[int, int, int, int]) -> bool:
     import h5py
-    try:
-        with h5py.File(path, "r") as handle:
-            for name in (*variables, "lat", "lon", "time"):
-                if name not in handle:
-                    return f"缺少变量 {name}"
-            if window is not None:
-                for name, first, last, origin in (("lat", window.i0, window.i1, LAT0),
-                                                   ("lon", window.j0, window.j1, LON0)):
-                    axis = handle[name]
-                    if (axis.shape != (last - first + 1,)
-                            or abs(float(axis[0]) - (origin + first * STEP)) > STEP / 2
-                            or abs(float(axis[-1]) - (origin + last * STEP)) > STEP / 2):
-                        return f"{name} 范围与请求区域不一致"
-    except OSError as exc:
-        return str(exc).split("\n")[0][:120]
-    return None
-
-
-# --------------------------------------------------------------------------
-# 下载
-# --------------------------------------------------------------------------
-
-def build_ce(variables: tuple[str, ...], window: Window) -> str:
-    box = f"[{window.i0}:1:{window.i1}][{window.j0}:1:{window.j1}]"
-    parts = [f"/{name}[0:1:0]{box}" for name in variables]
-    parts.append(f"/lat[{window.i0}:1:{window.i1}]")
-    parts.append(f"/lon[{window.j0}:1:{window.j1}]")
-    parts.append("/time[0:1:0]")
-    return ";".join(parts)
-
-
-def verify_window(window: Window, token: str) -> None:
-    """抽查四个边界索引的实际坐标，防止上游改网格后静默产出错位数据。
-
-    固定用 GRID_ANCHOR 这天，避免用户请求的首日恰好尚未发布时把整个任务带崩。
-    """
-    checks = (
-        ("lat", window.i0, LAT0 + window.i0 * STEP),
-        ("lat", window.i1, LAT0 + window.i1 * STEP),
-        ("lon", window.j0, LON0 + window.j0 * STEP),
-        ("lon", window.j1, LON0 + window.j1 * STEP),
-    )
-    for name, index, expected in checks:
-        query = urllib.parse.urlencode({"dap4.ce": f"/{name}[{index}:1:{index}]"})
-        body = read_url(f"{OPENDAP}/{GRANULE.format(GRID_ANCHOR)}.dap.csv?{query}",
-                        token).decode("utf-8", "replace")
+    i0, i1, j0, j1 = win
+    with _H5_LOCK:
         try:
-            actual = float(body.strip().splitlines()[-1].split(",")[-1])
-        except (IndexError, ValueError):
-            raise RuntimeError(f"网格校验失败，服务器返回：{body.strip()[:120]}") from None
-        if abs(actual - expected) > STEP / 2:
-            raise RuntimeError(
-                f"网格校验失败：{name}[{index}] 期望 {expected:.2f}，实际 {actual}。"
-                f"上游网格可能已变更，请核对后再下载")
+            with h5py.File(path, "r") as f:
+                return all(v in f and f[v].shape and all(d > 0 for d in f[v].shape) for v in (*variables, "lat", "lon", "time")) and f["lat"].shape == (i1 - i0 + 1,) and f["lon"].shape == (j1 - j0 + 1,)
+        except OSError:
+            return False
 
 
-def download_day(day: dt.date, target: Path, ce: str, token: str,
-                 variables: tuple[str, ...], window: Window) -> int:
-    """OPeNDAP 响应是 chunked、无 Content-Length 也不支持 Range，失败只能整个重下。"""
-    query = urllib.parse.urlencode({"dap4.ce": ce})
-    url = f"{OPENDAP}/{GRANULE.format(day)}.dap.nc4?{query}"
-    partial = target.with_name(f"{target.name}.{os.getpid()}.part")
-
-    last = "未知错误"
-    for attempt in range(1, RETRIES + 1):
+def download_one(title: str, target: Path, ce: str, variables: tuple[str, ...], win: tuple[int, int, int, int], token: str, overwrite: bool, retries: int, timeout: int, stop: threading.Event) -> tuple[str, int]:
+    if stop.is_set():
+        return "aborted", 0
+    if not overwrite and target.exists() and verify_nc4(target, variables, win):
+        return "skipped", 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.part")
+    url = f"{OPENDAP_BASE}/{title}.dap.nc4?{urllib.parse.urlencode({'dap4.ce': ce})}"
+    sess, last_err = get_session(token), "unknown error"
+    for i in range(1, retries + 1):
+        if stop.is_set():
+            return "aborted", 0
         try:
-            with urllib.request.urlopen(request(url, token), timeout=TIMEOUT) as response:
-                with partial.open("wb") as handle:
-                    while block := response.read(CHUNK_SIZE):
-                        handle.write(block)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            if (reason := verify_nc4(partial, variables, window)) is not None:
-                last = f"文件校验未通过：{reason}"
-            else:
+            with sess.get(url, stream=True, timeout=timeout) as r:
+                if r.status_code in (401, 403):
+                    stop.set()
+                    raise PermissionError(f"HTTP {r.status_code} 认证失败，请检查 token / PO.DAAC EULA")
+                if r.status_code in (400, 404):
+                    raise ValueError(f"HTTP {r.status_code}")
+                r.raise_for_status()
+                with partial.open("wb") as f:
+                    for chunk in r.iter_content(256 * 1024):
+                        if stop.is_set():
+                            return "aborted", 0
+                        if chunk:
+                            f.write(chunk)
+            if verify_nc4(partial, variables, win):
                 size = partial.stat().st_size
                 partial.replace(target)
-                return size
-        except urllib.error.HTTPError as exc:
-            partial.unlink(missing_ok=True)
-            last = classify(exc)          # 致命错误和"未发布"会在这里抛出
-        except (OSError, http.client.HTTPException) as exc:
-            last = str(exc) or exc.__class__.__name__
-        partial.unlink(missing_ok=True)
-        if attempt < RETRIES:
-            time.sleep(backoff(attempt))
-    raise RuntimeError(last)
-
-
-# --------------------------------------------------------------------------
-# 调度
-# --------------------------------------------------------------------------
-
-@dataclass
-class Summary:
-    done: int = 0
-    skipped: int = 0
-    missing: int = 0
-    nbytes: int = 0
-    failed: list[tuple[dt.date, str]] = field(default_factory=list)
-
-
-def target_for(day: dt.date, root: Path) -> Path:
-    return root / f"{day:%Y}" / f"MUR_SST_{day:%Y%m%d}.nc4"
-
-
-def run_year(year: int, days: list[dt.date], args, token: str, ce: str,
-             summary: Summary, label: str) -> None:
-    (args.output_dir / str(year)).mkdir(parents=True, exist_ok=True)
-    variables = tuple(args.vars)
-    window = bbox_to_window(args.bbox)
-
-    pending: list[tuple[dt.date, Path]] = []
-    for day in days:
-        target = target_for(day, args.output_dir)
-        # 重下的旧文件不在这里删：download_day 校验通过后才 replace，
-        # 提前删只会在中途失败时把旧文件也搭进去
-        if target.exists() and not args.overwrite and verify_nc4(target, variables, window) is None:
-            summary.skipped += 1
-            continue
-        pending.append((day, target))
-
-    if not pending:
-        out(f"{label} {year} 全部已完整，跳过 {len(days)} 天")
-        return
-
-    out(f"{label} {year}  待下 {len(pending)}/{len(days)} 天")
-    progress = tqdm(total=len(pending), desc=str(year), unit="天", disable=not sys.stderr.isatty())
-
-    def work(day: dt.date, target: Path):
-        try:
-            return day, "done", download_day(day, target, ce, token, variables, window), ""
-        except Missing as exc:
-            return day, "missing", 0, str(exc)
-        except Fatal:
+                return "done", size
+            last_err = "HDF5 完整性或维度校验失败"
+        except (PermissionError, ValueError):
             raise
-        except (RuntimeError, OSError, http.client.HTTPException) as exc:
-            return day, "failed", 0, str(exc) or exc.__class__.__name__
+        except Exception as exc:
+            last_err = mask(exc)
+        finally:
+            partial.unlink(missing_ok=True)
+        if i < retries and not stop.is_set():
+            time.sleep(min(30, 2 ** i) + random.uniform(0, 1))
+    raise RuntimeError(last_err)
 
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=f"通过 OPeNDAP 区域裁剪下载 GHRSST {SHORT_NAME} 海表温度。")
+    p.add_argument("years", nargs="?", help="年份，如 2020、2020-2022 或 2020,2022（省略默认当年）")
+    p.add_argument("--start-date", help="起始日期 YYYY-MM-DD（含）")
+    p.add_argument("--end-date", help="结束日期 YYYY-MM-DD（含）")
+    p.add_argument("--bbox", nargs=4, type=float, metavar=("W", "E", "S", "N"), default=[105.0, 125.0, 0.0, 25.0], help="裁剪区域 W E S N（默认南海 105 125 0 25）")
+    p.add_argument("-v", "--variables", "--vars", dest="variables", nargs="+", default=list(DEFAULT_VARS), help="下载变量列表")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/mur_sst"), help="输出目录（默认 data/mur_sst）")
+    p.add_argument("--token-file", type=Path, default=None, help="Earthdata token 文件（默认 ~/.edl_token）")
+    p.add_argument("-j", "--jobs", type=int, default=4, help="并发下载数（1-8，默认 4）")
+    p.add_argument("--retries", type=int, default=4, help="重试次数（默认 4）")
+    p.add_argument("--timeout", type=int, default=60, help="单次请求超时秒数（默认 60）")
+    p.add_argument("--overwrite", action="store_true", help="覆盖已存在的有效文件")
+    p.add_argument("-n", "--dry-run", action="store_true", help="仅查 CMR 目录并输出计划，不下载、不建目录")
+    args = p.parse_args(argv)
     try:
-        with futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            submitted = [pool.submit(work, day, target) for day, target in pending]
-            try:
-                for future in futures.as_completed(submitted):
-                    day, status, size, detail = future.result()
-                    progress.update()
-                    summary.nbytes += size
-                    if status == "done":
-                        summary.done += 1
-                    elif status == "missing":
-                        summary.missing += 1
-                    else:
-                        summary.failed.append((day, detail))
-            except (KeyboardInterrupt, Fatal):
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
-    finally:
-        progress.close()
-
-
-def show_plan(days: list[dt.date], args) -> int:
-    window = bbox_to_window(args.bbox)
-    rows, cols = window.shape
-    out(f"目标目录：{args.output_dir}")
-    out(f"区域：{args.bbox_text}   网格窗口 lat[{window.i0}:{window.i1}] "
-        f"lon[{window.j0}:{window.j1}]  {rows} x {cols} 格点")
-    out(f"变量：{', '.join(args.vars)}")
-    out("")
-    out("年份    总天数  已完成  待下载  预估体积")
-
-    by_year: dict[int, list[dt.date]] = {}
-    for day in days:
-        by_year.setdefault(day.year, []).append(day)
-
-    variables = tuple(args.vars)
-    total_pending = 0
-    for year, group in sorted(by_year.items()):
-        have = sum(1 for day in group
-                   if not args.overwrite and (target := target_for(day, args.output_dir)).exists()
-                   and verify_nc4(target, variables, window) is None)
-        need = len(group) - have
-        size = need * EST_PER_DAY
-        total_pending += size
-        out(f"{year}  {len(group):>6}  {have:>6}  {need:>6}  {format_bytes(size)}")
-
-    free = shutil.disk_usage(args.output_dir).free
-    out(f"\n合计 {len(days)} 天，待下载约 {format_bytes(total_pending)}（估算），"
-        f"目标盘可用 {format_bytes(free)}")
-    if total_pending > free:
-        log("注意：可用空间可能不足，需分批或先腾空间")
-    return 0
-
-
-def main() -> int:
-    this_year = dt.date.today().year
-    parser = argparse.ArgumentParser(
-        description="下载 GHRSST MUR L4 海表温度（MUR-JPL-L4-GLOB-v4.1）的区域子集。",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"""日期写法（可用逗号组合）：
-  {this_year}                   整年（省略参数时的默认值）
-  2020-2024               年份区间
-  202601 或 2026-01       整月
-  202601-202603           月份区间
-  20260115 或 2026-01-15  单日
-  20260101-20260131       日期区间
-  2020,2023-2024          组合
-
-可用范围 {FIRST_DAY} 至今；数据集逐日连续无缺。
-中断后重跑同样的命令即可，已完整的文件会自动跳过。""")
-    parser.add_argument("dates", nargs="?", default=str(this_year),
-                        help=f"日期或范围，默认今年（{this_year}）")
-    parser.add_argument("-o", "--output-dir", type=Path, default=Path.cwd(),
-                        help="输出根目录，按年建子目录，默认当前工作目录")
-    parser.add_argument("--bbox", default=",".join(str(v) for v in DEFAULT_BBOX),
-                        help="区域 西,南,东,北，默认南海 105,0,125,25")
-    parser.add_argument("--vars", default=",".join(DEFAULT_VARS),
-                        help=f"变量，逗号分隔，默认 {','.join(DEFAULT_VARS)}")
-    parser.add_argument("-j", "--jobs", type=int, default=4,
-                        help=f"并发数，默认 4，上限 {MAX_JOBS}")
-    parser.add_argument("--token-file", type=Path, default=None,
-                        help=f"Earthdata token 文件，默认 {DEFAULT_TOKEN_FILE}"
-                             f"，也可用环境变量 EARTHDATA_TOKEN")
-    parser.add_argument("-n", "--dry-run", action="store_true",
-                        help="只列出计划和本地状态，不下载")
-    parser.add_argument("--overwrite", action="store_true",
-                        help="已存在的文件也重新下载，预检查计入待下载量")
-    args = parser.parse_args()
-
-    try:
-        import h5py  # noqa: F401
-    except ImportError:
-        log("错误：需要 h5py 才能校验下载的文件是否完整，请先 pip install h5py")
-        return 2
-
-    try:
-        args.bbox = parse_bbox(args.bbox)
-        args.vars = [v.strip() for v in args.vars.split(",") if v.strip()]
-        if not args.vars:
-            raise argparse.ArgumentTypeError("--vars 不能为空")
-        window = bbox_to_window(args.bbox)
-        days = clip_dates(parse_dates(args.dates))
-    except argparse.ArgumentTypeError as exc:
-        log(f"参数错误：{exc}")
-        return 2
-    args.bbox_text = ",".join(f"{v:g}" for v in args.bbox)
-
-    if not days:
-        log("没有可下载的日期")
-        return 2
-    args.jobs = max(1, min(args.jobs, MAX_JOBS))
-
-    args.output_dir = args.output_dir.expanduser().resolve()
-    try:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        log(f"错误：无法创建输出目录 {args.output_dir}：{exc}")
+        bbox, win = validate_bbox(args.bbox)
+        ranges = resolve_ranges(args.years, args.start_date, args.end_date)
+        variables = tuple(v.strip() for item in args.variables for v in item.split(",") if v.strip())
+        if not variables or args.retries < 1 or args.timeout < 1:
+            raise ValueError("变量不能为空，--retries 和 --timeout 须 >= 1")
+    except ValueError as exc:
+        print(f"参数错误：{exc}", file=sys.stderr)
         return 1
 
+    granules: list[tuple[str, str]] = []
+    try:
+        with requests.Session() as cmr:
+            for s, e in ranges:
+                items = search_granules(cmr, s, e, args.retries, args.timeout)
+                print(f"  CMR {SHORT_NAME} {s}..{e}: {len(items)} 天")
+                granules.extend(items)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"错误：{mask(exc)}", file=sys.stderr)
+        return 1
+    if not granules:
+        print("未找到匹配的 granule。", file=sys.stderr)
+        return 1
     if args.dry_run:
-        try:
-            return show_plan(days, args)
-        except KeyboardInterrupt:
-            return 130
-
+        print(f"DRY-RUN 合计：{len(granules)} 天 | bbox={list(bbox)} ({win[1]-win[0]+1}x{win[3]-win[2]+1}) | 输出目录={args.output}")
+        return 0
+    if importlib.util.find_spec("h5py") is None:
+        print("缺少依赖 h5py，请安装：python -m pip install -r requirements.txt", file=sys.stderr)
+        return 1
     try:
         token = load_token(args.token_file)
-        check_token(token)
     except RuntimeError as exc:
-        log(f"错误：{exc}")
-        log(f"生成方法：登录 https://urs.earthdata.nasa.gov 后在 profile 里 "
-            f"Generate Token，把它单独存成一行文本放到 {DEFAULT_TOKEN_FILE}")
-        return 2
-
-    try:
-        verify_window(window, token)
-    except (RuntimeError, Missing) as exc:
-        log(f"错误：{exc}")
-        # OPeNDAP 对失效 token 返回的是 500 而不是 401，光看状态码看不出来
-        log("若上面是 HTTP 401/403/500，多半是 token 失效或未授权 PO.DAAC 应用，"
-            "请到 https://urs.earthdata.nasa.gov 重新生成后覆盖 token 文件")
+        print(f"认证错误：{exc}", file=sys.stderr)
         return 1
-    rows, cols = window.shape
-    out(f"网格窗口 {rows} x {cols} 格点已校验（{args.bbox_text}）")
 
-    by_year: dict[int, list[dt.date]] = {}
-    for day in days:
-        by_year.setdefault(day.year, []).append(day)
-
-    out(f"目标目录：{args.output_dir}")
-    out(f"计划处理 {len(by_year)} 个年份，共 {len(days)} 天，{args.jobs} 并发\n")
-
-    ce = build_ce(tuple(args.vars), window)
-    summary = Summary()
-    interrupted = False
+    i0, i1, j0, j1 = win
+    box = f"[{i0}:1:{i1}][{j0}:1:{j1}]"
+    ce = ";".join([*(f"/{v}[0:1:0]{box}" for v in variables), f"/lat[{i0}:1:{i1}]", f"/lon[{j0}:1:{j1}]", "/time[0:1:0]"])
+    stop, counts, total_bytes, aborted, auth_err = threading.Event(), {"done": 0, "skipped": 0, "failed": 0, "aborted": 0}, 0, False, None
+    ex = futures.ThreadPoolExecutor(max_workers=max(1, min(8, args.jobs)))
     try:
-        for index, (year, group) in enumerate(sorted(by_year.items()), start=1):
-            run_year(year, group, args, token, ce, summary, f"[{index}/{len(by_year)}]")
+        fmap = {ex.submit(download_one, t, args.output / d[:4] / f"MUR_SST_{d}.nc4", ce, variables, win, token, args.overwrite, args.retries, args.timeout, stop): d for d, t in granules}
+        for fut in tqdm(futures.as_completed(fmap), total=len(fmap), unit="day", disable=None):
+            try:
+                st, nb = fut.result()
+                counts[st] += 1
+                total_bytes += nb
+            except PermissionError as exc:
+                auth_err, aborted = str(exc), True
+                stop.set()
+                tqdm.write(f"[FATAL] {fmap[fut]}: {exc}", file=sys.stderr)
+                break
+            except Exception as exc:
+                counts["failed"] += 1
+                tqdm.write(f"[ERR] {fmap[fut]}: {mask(exc)}", file=sys.stderr)
     except KeyboardInterrupt:
-        interrupted = True
-        log("\n已中断，重跑同样的命令可继续。")
-    except Fatal as exc:
-        log(f"\n中止：{exc}")
-        return 1
-
-    out(f"\n汇总：完成 {summary.done}，跳过 {summary.skipped}，"
-        f"未发布 {summary.missing}，失败 {len(summary.failed)}，"
-        f"合计 {format_bytes(summary.nbytes)}")
-    if summary.failed:
-        out("失败日期（重跑同样的命令可补齐）：")
-        for day, detail in summary.failed[:20]:
-            out(f"  {day}  {detail}")
-        if len(summary.failed) > 20:
-            out(f"  ...还有 {len(summary.failed) - 20} 天")
-    if interrupted:
+        stop.set()
+        aborted = True
+        print("\n已中断，重跑可续传。", file=sys.stderr)
         return 130
-    return 1 if summary.failed else 0
+    finally:
+        ex.shutdown(wait=not aborted, cancel_futures=aborted)
+        with _SESS_LOCK:
+            for s in _SESSIONS:
+                s.close()
+            _SESSIONS.clear()
+    print(f"完成：{counts}，共下载 {total_bytes / 1e6:.1f} MB")
+    return 1 if (auth_err or counts["failed"]) else 0
 
 
 if __name__ == "__main__":

@@ -1,40 +1,31 @@
-# SCSORA
+# SCSORA 逐日再分析
 
-脚本：[download_scsora.py](../download_scsora.py)。下载上游逐日再分析的年度 NetCDF 原件，不做区域或变量裁剪。
+脚本：[download_scsora.py](../download_scsora.py)。公开下载南海高分辨率海洋再分析（SCSORA）年度逐日 NetCDF 原件，不做区域或变量裁剪，无需账号。
 
-## 配置与用法
-
-- 年份必填，脚本支持 2001–2024。
-- 每年一个 `SCSORA_daily_YYYY.nc`，默认保存到当前工作目录。
-- 只使用公开下载入口；依赖安装和代理设置见 [README](../README.md)。
+## 用法示例
 
 ```powershell
-# 查询大小和本地状态，不下载数据正文
-python download_scsora.py 2001 -n -o "D:\SCSORA"
+# 仅发送 HEAD 查询远端大小与本地状态（不创建目录）
+python download_scsora.py 2001-2003 -n
 
-# 下载一个年份
-python download_scsora.py 2001 -o "D:\SCSORA"
+# 下载单个年份（默认输出 data/scsora）
+python download_scsora.py 2001
 
-# 连续或不连续年份
-python download_scsora.py 2001,2003-2005 -o "D:\SCSORA" --stop-on-error
+# 下载多个年份，遇错即停
+python download_scsora.py 2001,2003-2005 -o data/scsora --stop-on-error
 ```
 
-| 参数 | 作用 |
-| --- | --- |
-| `-n/--dry-run` | 发送 HEAD 查询远端大小，显示计划；任一年查询失败时返回退出码 1 |
-| `--overwrite` | 重下大小不符的已有文件，下载完整后再替换；同大小文件仍跳过 |
-| `--stop-on-error` | 一个年份失败后停止；默认继续其他年份 |
+## 参数与恢复说明
 
-## 空间、校验与恢复
+- 位置参数 `years` 必填，支持 2001 起单年、区间或逗号组合（具体已发布年份以远端 HEAD 响应为准）；输出文件 `SCSORA_daily_<YYYY>.nc`，默认目录 `data/scsora`。
+- 每年原件约 `172 GiB`，下载前请先用 `-n` 核对体积与磁盘可用空间。
+- 断点续传：按年串行写入 `.part`，中断后重跑相同命令通过 HTTP `Range` + `ETag` 续传；完成后校验字节数并原子替换为正式文件。`--overwrite` 会清理残留 `.part` 从头重下并覆盖目标文件。
+- 命令行单行替代（无需 Python 脚本，单年直下并支持续传）：
+  - `curl -C - -O https://www.hellosea.org.cn/SCSORA/SCSORA_daily_2001.nc`
+  - `aria2c -c -x 4 -s 4 https://www.hellosea.org.cn/SCSORA/SCSORA_daily_2001.nc`
 
-年度原件体积很大，按约 172 GiB/年做初步空间规划，实际大小以 HEAD 结果为准。多年度下载需容纳全部已完成年份；重下大小不符的文件时，会保留旧文件直到新文件完整，因此还需容纳新文件。临时文件与最终文件在同一目录，改名不额外复制一份。
+## 文献与数据来源
 
-脚本按年串行，没有 `-j` 参数。下载先写 `.part`，中断后重跑相同命令进行字节续传；不要删除需要继续使用的 `.part`。最终文件按远端字节数检查，不做校验和或 NetCDF 内容校验。跨运行续传未保存旧文件的远端版本标识，若已知上游替换过原件，应将旧临时文件移开后重新下载。
-
-正式下载退出码：`0` 全部成功或跳过，`1` 有年份失败，`2` 参数错误，`130` 中断。
-
-## 数据源与使用说明
-
-源目录：<https://www.hellosea.org.cn/SCSORA/>。
-
-变量、网格、引用方式和使用许可需向数据提供方确认，不能仅凭文件名推断。
+- 数据目录：<https://www.hellosea.org.cn/SCSORA/>
+- 数据论文（ESSD 2026）：<https://doi.org/10.5194/essd-18-8471-2026>
+- ScienceDB 官方归档 DOI：<https://doi.org/10.12378/geodb.2026.2.005.V1>

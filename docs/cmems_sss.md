@@ -1,63 +1,34 @@
-# Copernicus Marine 海表盐度与密度
+# CMEMS 多源融合海表盐度与密度（015_013）
 
-脚本：[download_cmems_sss.py](../download_cmems_sss.py)。通过 Toolbox 获取产品 `MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013` 的区域日或月数据。
+脚本：[download_cmems_sss.py](../download_cmems_sss.py)。通过 Copernicus Marine Toolbox 服务端裁剪获取 L4 逐日或逐月海表盐度与密度，按自然年保存 NetCDF。需先运行 `copernicusmarine login`。
 
 ## 默认配置
 
-- 起止日期必填，首尾均包含，使用 `YYYY-MM-DD`。
-- 区域：西北太平洋 `100 180 0 60`，顺序为 **西、东、南、北**；0.125° 表层网格。
-- 频率：`--frequency daily`；`monthly` 使用独立月产品。
+- 产品：`MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013`（1993-01-01 起，0.125° 网格），采用现行活跃 `-m` 数据集 ID：
+  - 日产品：`cmems_obs-mob_glo_phy-sss_my_multi_P1D-m`（MY）/ `cmems_obs-mob_glo_phy-sss_nrt_multi_P1D-m`（NRT）
+  - 月产品：`cmems_obs-mob_glo_phy-sss_my_multi_P1M-m`（MY）/ `cmems_obs-mob_glo_phy-sss_nrt_multi_P1M-m`（NRT）
+- 区域：`100 180 0 60`（西北太平洋，`W E S N`）。
 - 变量：`sos sos_error dos dos_error sea_ice_fraction`。
-- 来源：`--source auto` 以脚本固定的 2024-01-01 为分界，之前用 MY、自该日起用 NRT，跨界拆分；并非动态寻找 MY/NRT 边界。
-- 输出：当前工作目录，按源和年份分文件，名称为 `CMEMS_SSS_SSD_<源>_<频率>_<开始日>_<结束日>.nc`。
+- 来源与输出：`--source auto`（默认优先 MY，超出覆盖自动回退 NRT），输出至 `data/cmems_sss/CMEMS_SSS_SSD_<my|nrt>_<daily|monthly>_<开始日>_<结束日>.nc`。
 
-| 频率 | MY 数据集 | NRT 数据集 |
-| --- | --- | --- |
-| 日 | `cmems_obs-mob_glo_phy-sss_my_multi_P1D` | `cmems_obs-mob_glo_phy-sss_nrt_multi_P1D` |
-| 月 | `cmems_obs-mob_glo_phy-sss_my_multi_P1M` | `cmems_obs-mob_glo_phy-sss_nrt_multi_P1M` |
-
-## 认证与用法
-
-按 [README](../README.md) 安装依赖，运行 `copernicusmarine login` 保存凭据。代理设置见 [网络与代理](../README.md#网络与代理)。
+## 常用命令
 
 ```powershell
-# 单日预检查
-python download_cmems_sss.py --start-date 2024-01-01 --end-date 2024-01-01 -n -o "D:\CMEMS_SSS"
+# 联网估算单月日产品大小（不下载、不建目录）
+python download_cmems_sss.py --start-date 2024-01-01 --end-date 2024-01-31 -n
 
-# 单日下载默认区域和变量
-python download_cmems_sss.py --start-date 2024-01-01 --end-date 2024-01-01 -o "D:\CMEMS_SSS"
+# 下载 2020-2024 年默认区域与变量
+python download_cmems_sss.py --start-date 2020-01-01 --end-date 2024-12-31 -o data/cmems_sss
 
-# 年度盐度与误差，使用独立目录
-python download_cmems_sss.py --start-date 2001-01-01 --end-date 2001-12-31 -v sos sos_error -o "D:\CMEMS_SSS_salinity"
-
-# 月产品：包含 2001 年 1 月至 12 月的时间戳
-python download_cmems_sss.py --start-date 2001-01-01 --end-date 2001-12-01 --frequency monthly -o "D:\CMEMS_SSS_monthly"
+# 下载月产品并指定 NRT 来源
+python download_cmems_sss.py --start-date 2025-01-01 --end-date 2025-12-31 --frequency monthly --source nrt -o data/cmems_sss
 ```
 
-| 参数 | 作用 |
-| --- | --- |
-| `--bbox W E S N` | 经度 -180..180、纬度 -90..90，不跨日期变更线 |
-| `-v/--variables` | 从默认五变量中选择 |
-| `--source auto\|my\|nrt` | 选择来源，仍会核对源站覆盖；NRT 请求不能早于脚本分界日 |
-| `--dataset-version` | 固定目录版本；跨 MY/NRT 的请求需拆开固定 |
-| `--compression 0..9` | 压缩级别，默认 1 |
-| `--retries` | 每个文件总尝试次数，默认 3；不包含启动时的坐标查询 |
-| `--overwrite`、`--stop-on-error`、`--no-progress` | 替换已有文件、失败后停止、关闭动态进度 |
+常用特有参数：`--start-date`、`--end-date`（必填，首尾含）、`--frequency daily|monthly`、`--source auto|my|nrt`、`--dataset-version`（需配合 `my` 或 `nrt`）。
 
-月产品只选择区间内每月 1 日的时间戳，起止日期建议使用月初；每个按年拆分的区间都需包含月时间戳，否则报错。区域按格点中心选择，默认经度为 100.0625–179.9375（640 点）、纬度为 0.0625–59.9375（480 点）；运行时打印实际边界。
+## 数据说明与参考
 
-## 预检查、校验与恢复
-
-`-n` 联网读取坐标、逐项核对请求时间并估算待下载文件，不创建输出目录；已有文件仍会检查。正式任务按源和年份串行，直接请求下载，不重复估算。传输量可能明显大于输出文件。
-
-先写同目录 `.partial.nc`，检查时间轴、经纬度、变量维度并抽读首尾时次，再写入请求参数并替换正式文件。已有文件执行相同检查，不重复扫描全部数据。匹配的文件跳过，无法通过检查或参数不同的文件保留并报告失败；使用 `--overwrite` 才替换。未完成文件重新请求，不支持字节续传。同一输出目录一次运行一个实例。
-
-未指定 `--dataset-version` 时，已有文件检查不会比较源站自动解析的产品版本。需要固定版本的数据集应显式指定版本并使用独立目录。
-
-## 数据含义与来源
-
-`sos` 为海表盐度，`sos_error` 为其误差；`dos` 为海表密度（kg/m³），`dos_error` 为密度误差；`sea_ice_fraction` 为海冰面积百分比。保留源数值、单位和缺测属性，月产品不是脚本对日产品临时求平均。
-
-- [产品下载页](https://data.marine.copernicus.eu/product/MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013/download)。
-- [用户手册](https://documentation.marine.copernicus.eu/PUM/CMEMS-MOB-PUM-015-013.pdf)。
-- [Toolbox subset](https://toolbox-docs.marine.copernicus.eu/en/stable/usage/subset-usage.html)。
+- `sos` 为海表实用盐度（1e-3），`dos` 为海表密度（kg/m³），`*_error` 为对应估计误差，`sea_ice_fraction` 为海冰覆盖率。
+- `--source auto` 在 MY 未覆盖目标时段时自动切换 NRT；若需精准衔接 MY 截止日，可分两段显式指定 `--source my` 与 `--source nrt`。
+- 官方产品：[MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013](https://data.marine.copernicus.eu/product/MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013/description)
+- 用户手册：[CMEMS-MOB-PUM-015-013.pdf](https://documentation.marine.copernicus.eu/PUM/CMEMS-MOB-PUM-015-013.pdf)

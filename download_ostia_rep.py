@@ -1,368 +1,139 @@
 #!/usr/bin/env python3
-"""Download monthly or yearly Northwest Pacific subsets of OSTIA REP L4 SST."""
+"""使用 Copernicus Marine Toolbox 下载 OSTIA REP L4 逐日海表温度数据。"""
 from __future__ import annotations
 
-import argparse
-import json
-import logging
-import math
-import sys
-import time
-from dataclasses import dataclass
+import argparse, calendar, logging, math, re, sys, time
 from datetime import date, timedelta
 from pathlib import Path
 
-
-PRODUCT_ID = "SST_GLO_SST_L4_REP_OBSERVATIONS_010_011"
 DATASET_ID = "METOFFICE-GLO-SST-L4-REP-OBS-SST"
 PRODUCT_START = date(1981, 10, 1)
 DEFAULT_BBOX = (100.0, 180.0, 0.0, 60.0)
 DEFAULT_VARIABLES = ("analysed_sst", "analysis_error")
-VALID_VARIABLES = frozenset(
-    ("analysed_sst", "analysis_error", "sea_ice_fraction", "mask")
-)
-REQUEST_ATTR = "ostia_rep_download_request"
+_SECRET_RE = re.compile(r"(?i)((?:token|key|password|secret|signature|authorization)[=:]\s*(?:bearer\s+|basic\s+)?|bearer\s+)[^\s&'\";]+")
 
 
-class DownloadError(ValueError):
-    """Locally generated error whose text is safe to display."""
-
-
-@dataclass(frozen=True)
-class Job:
-    start: date
-    end: date
+def mask_error(exc: BaseException) -> str:
+    msg = _SECRET_RE.sub(r"\1***", str(exc)).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 
 def parse_date(text: str) -> date:
     try:
         return date.fromisoformat(text)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("date must use YYYY-MM-DD") from exc
+        raise argparse.ArgumentTypeError("日期格式需为 YYYY-MM-DD") from exc
 
 
-def positive_int(text: str) -> int:
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be >= 1")
-    return value
+def fmt_mb(val: float | None) -> str:
+    return "未知" if val is None or not math.isfinite(float(val)) else f"{float(val):.2f} MB"
 
 
-def format_bytes(value: float | None) -> str:
-    if value is None:
-        return "unknown"
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if value < 1024:
-            return f"{value:.2f} {unit}"
-        value /= 1024
-    return f"{value:.2f} TiB"
-
-
-def next_month(day: date) -> date:
-    return date(day.year + (day.month == 12), day.month % 12 + 1, 1)
-
-
-def build_jobs(start: date, end: date, chunk: str) -> list[Job]:
-    jobs: list[Job] = []
-    cursor = start
-    while cursor <= end:
-        if chunk == "monthly":
-            boundary = next_month(date(cursor.year, cursor.month, 1)) - timedelta(days=1)
-        else:
-            boundary = date(cursor.year, 12, 31)
-        boundary = min(boundary, end)
-        jobs.append(Job(cursor, boundary))
-        cursor = boundary + timedelta(days=1)
+def build_jobs(start: date, end: date, chunk: str) -> list[tuple[date, date]]:
+    jobs, cur = [], start
+    while cur <= end:
+        bound = date(cur.year, cur.month, calendar.monthrange(cur.year, cur.month)[1]) if chunk == "monthly" else date(cur.year, 12, 31)
+        bound = min(bound, end)
+        jobs.append((cur, bound))
+        cur = bound + timedelta(days=1)
     return jobs
 
 
-def expected_days(job: Job):
-    import numpy as np
-
-    return np.arange(job.start.isoformat(), (job.end + timedelta(days=1)).isoformat(),
-                     dtype="datetime64[D]")
-
-
-def request(args, job: Job) -> dict:
-    west, east, south, north = args.bbox
-    return {
-        "dataset_id": DATASET_ID,
-        "dataset_version": args.dataset_version,
-        "variables": args.variables,
-        "minimum_longitude": west,
-        "maximum_longitude": east,
-        "minimum_latitude": south,
-        "maximum_latitude": north,
-        "start_datetime": f"{job.start.isoformat()}T00:00:00",
-        "end_datetime": f"{job.end.isoformat()}T23:59:59",
-        "coordinates_selection_method": "inside",
-    }
-
-
-def request_signature(args, job: Job, source: dict) -> str:
-    payload = {
-        "product_id": PRODUCT_ID,
-        "request": request(args, job),
-        "source": source,
-    }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
-
-
-def output_name(job: Job) -> str:
-    return f"OSTIA_REP_daily_{job.start}_{job.end}.nc"
-
-
-def inspect_remote(args) -> dict:
-    import copernicusmarine as cm
-    import numpy as np
-
-    west, east, south, north = args.bbox
-    with cm.open_dataset(
-            dataset_id=DATASET_ID,
-            dataset_version=args.dataset_version,
-            variables=args.variables,
-            minimum_longitude=west,
-            maximum_longitude=east,
-            minimum_latitude=south,
-            maximum_latitude=north,
-            coordinates_selection_method="inside") as remote:
-        times = remote.time.values.astype("datetime64[D]")
-        longitudes = remote.longitude.values.copy()
-        latitudes = remote.latitude.values.copy()
-        if not times.size or np.isnat(times).any() or not np.array_equal(times, np.unique(times)):
-            raise DownloadError("remote time coordinate is empty, invalid, duplicated, or unordered")
-        if not longitudes.size or not latitudes.size:
-            raise DownloadError("the selected bbox contains no grid centers")
-        missing_variables = [name for name in args.variables if name not in remote]
-        if missing_variables:
-            raise DownloadError(f"remote variables are missing: {', '.join(missing_variables)}")
-        return {
-            "time": times,
-            "longitude": longitudes,
-            "latitude": latitudes,
-            "source": {
-                "dataset_id": DATASET_ID,
-                "dataset_version": args.dataset_version or "latest",
-                "product_version": str(remote.attrs.get("product_version", "")),
-            },
-        }
-
-
-def validate_coverage(jobs: list[Job], available) -> None:
-    import numpy as np
-
-    for job in jobs:
-        wanted = expected_days(job)
-        missing = wanted[~np.isin(wanted, available)]
-        if missing.size:
-            raise DownloadError(
-                f"requested dates are unavailable ({missing[0]} through {missing[-1]}); "
-                f"remote coverage is {available[0]} through {available[-1]}")
-
-
-def verify(path: Path, args, job: Job, metadata: dict,
-           identity: str | None = None) -> str | None:
-    import numpy as np
-    import xarray as xr
-
-    try:
-        with xr.open_dataset(path, decode_timedelta=False) as data:
-            if identity is not None and data.attrs.get(REQUEST_ATTR) != identity:
-                return "request parameters or source version differ (or provenance is missing)"
-            expected = expected_days(job)
-            if "time" not in data.coords or not np.array_equal(
-                    data.time.values.astype("datetime64[D]"), expected):
-                return "time coordinate is incomplete, duplicated, or unordered"
-            for name in ("longitude", "latitude"):
-                if name not in data.coords or not np.array_equal(
-                        data[name].values, metadata[name]):
-                    return f"{name} grid differs from the requested remote grid"
-            for name in args.variables:
-                if name not in data:
-                    return f"variable is missing: {name}"
-                if set(data[name].dims) != {"time", "latitude", "longitude"}:
-                    return f"unexpected dimensions for {name}: {data[name].dims}"
-                data[name].isel(time=[0, -1]).load()
-    except Exception as exc:
-        return f"unreadable NetCDF ({type(exc).__name__})"
-    return None
-
-
-def response_size(response, name: str) -> float | None:
-    value = getattr(response, name, None)
-    if value is None:
-        return None
-    value = float(value) * 1024 ** 2
-    return value if math.isfinite(value) and value >= 0 else None
-
-
-def check_status(response, dry_run: bool = False) -> None:
-    wanted = "001" if dry_run else "000"
-    if getattr(response.status, "value", response.status) != wanted:
-        raise RuntimeError("Copernicus request did not succeed")
-
-
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--start-date", required=True, type=parse_date, metavar="YYYY-MM-DD")
-    p.add_argument("--end-date", required=True, type=parse_date, metavar="YYYY-MM-DD")
-    p.add_argument("-o", "--output-dir", type=Path, default=Path.cwd())
-    p.add_argument("--bbox", type=float, nargs=4, default=DEFAULT_BBOX,
-                   metavar=("W", "E", "S", "N"), help="default: 100 180 0 60")
-    p.add_argument("-v", "--variables", nargs="+", default=list(DEFAULT_VARIABLES),
-                   help="analysed_sst analysis_error sea_ice_fraction mask")
-    p.add_argument("--chunk", choices=("monthly", "yearly"), default="monthly",
-                   help="output time chunk (default: monthly)")
-    p.add_argument("--dataset-version", help="pin a Copernicus dataset version")
-    p.add_argument("--compression", type=int, choices=range(10), default=1)
-    p.add_argument("--retries", type=positive_int, default=3)
-    p.add_argument("-n", "--dry-run", action="store_true")
-    p.add_argument("--overwrite", action="store_true")
-    p.add_argument("--stop-on-error", action="store_true")
-    p.add_argument("--no-progress", action="store_true")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="按月或按年裁剪下载 OSTIA REP L4 逐日 foundation SST（0.05°）。")
+    p.add_argument("--start-date", required=True, type=parse_date, metavar="YYYY-MM-DD", help="起始日期（含）")
+    p.add_argument("--end-date", required=True, type=parse_date, metavar="YYYY-MM-DD", help="结束日期（含）")
+    p.add_argument("-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/ostia_rep"), help="输出目录，默认 data/ostia_rep")
+    p.add_argument("--bbox", type=float, nargs=4, metavar=("W", "E", "S", "N"), default=list(DEFAULT_BBOX), help="区域 W E S N，默认 100 180 0 60")
+    p.add_argument("-v", "--variables", nargs="+", default=list(DEFAULT_VARIABLES), help="变量列表，默认 analysed_sst analysis_error")
+    p.add_argument("--chunk", choices=("monthly", "yearly"), default="monthly", help="输出分片方式，默认 monthly")
+    p.add_argument("--dataset-version", default=None, help="可选：固定 CMEMS 数据集版本")
+    p.add_argument("--compression", type=int, choices=range(10), default=1, metavar="0-9", help="压缩级别，默认 1")
+    p.add_argument("--retries", type=int, default=3, help="单文件最大尝试次数，默认 3")
+    p.add_argument("-n", "--dry-run", action="store_true", help="仅联网查询估算，不下载、不建目录")
+    p.add_argument("--overwrite", action="store_true", help="覆盖已有非空文件")
+    p.add_argument("--stop-on-error", action="store_true", help="任一文件失败即停止")
+    p.add_argument("--no-progress", action="store_true", help="关闭进度条")
     return p
-
-
-def validate_args(p: argparse.ArgumentParser, args) -> None:
-    if args.start_date > args.end_date:
-        p.error("--start-date must not be after --end-date")
-    if args.start_date < PRODUCT_START:
-        p.error(f"this product starts on {PRODUCT_START}")
-    west, east, south, north = args.bbox
-    if (not all(math.isfinite(value) for value in args.bbox)
-            or not (-180 <= west < east <= 180 and -90 <= south < north <= 90)):
-        p.error("bbox requires -180 <= W < E <= 180 and -90 <= S < N <= 90")
-    args.variables = sorted(set(args.variables))
-    unknown = sorted(set(args.variables) - VALID_VARIABLES)
-    if unknown:
-        p.error(f"unknown variables: {', '.join(unknown)}")
 
 
 def run(args) -> int:
     import copernicusmarine as cm
-    import netCDF4
-    from tqdm import tqdm
 
-    logging.getLogger("copernicusmarine").setLevel(logging.ERROR)
+    logging.getLogger("copernicusmarine").setLevel(logging.WARNING)
+    output = args.output.expanduser().resolve()
     jobs = build_jobs(args.start_date, args.end_date, args.chunk)
-    print("Inspecting official remote coordinates, variables, and time coverage...", flush=True)
-    metadata = inspect_remote(args)
-    validate_coverage(jobs, metadata["time"])
-    output = args.output_dir.expanduser().resolve()
-    lon, lat = metadata["longitude"], metadata["latitude"]
-    print(f"Product: {PRODUCT_ID}")
-    print(f"Dataset: {DATASET_ID}; source: {metadata['source']}")
-    print(f"Remote time coverage: {metadata['time'][0]} through {metadata['time'][-1]}")
-    print(f"Dates: {args.start_date} through {args.end_date}; chunk: {args.chunk}")
-    print(f"Requested bbox (W E S N): {' '.join(map(str, args.bbox))}")
-    print(f"Selected grid centers: lon {lon[0]}..{lon[-1]} ({lon.size}), "
-          f"lat {lat[0]}..{lat[-1]} ({lat.size})")
-    print(f"Variables: {', '.join(args.variables)}")
-    print(f"Output: {output}; files: {len(jobs)}", flush=True)
+    w, e, s, n = args.bbox
+    print(f"数据集: {DATASET_ID} | 区域: {w} {e} {s} {n} | 分片: {args.chunk} ({len(jobs)} 个) | 输出: {output}", flush=True)
     if not args.dry_run:
         output.mkdir(parents=True, exist_ok=True)
-
-    visible = sys.stderr.isatty() and not args.no_progress
-    bar = tqdm(total=len(jobs), desc="Files", unit="file", disable=not visible)
-    done = skipped = failures = 0
-    total_file = total_transfer = 0.0
-    estimates_complete = True
-
-    def report(message: str) -> None:
-        tqdm.write(message) if visible else print(message, flush=True)
-
-    try:
-        for index, job in enumerate(jobs, 1):
-            target = output / output_name(job)
-            identity = request_signature(args, job, metadata["source"])
-            label = f"[{index}/{len(jobs)}] {job.start}..{job.end}"
-            if target.exists() and not args.overwrite:
-                problem = verify(target, args, job, metadata, identity)
-                if problem is None:
-                    report(f"{label}: verified, skip")
-                    skipped += 1
+    done = skipped = failed = 0
+    hide_bar = args.no_progress or not sys.stderr.isatty()
+    for i, (start, end) in enumerate(jobs, 1):
+        target = output / f"OSTIA_REP_daily_{start}_{end}.nc"
+        prefix = f"[{i}/{len(jobs)}] {start}..{end}"
+        if target.exists() and target.stat().st_size > 0 and not args.overwrite:
+            print(f"{prefix}: 已存在，跳过 ({target.name})", flush=True)
+            skipped += 1
+            continue
+        req = dict(dataset_id=DATASET_ID, dataset_version=args.dataset_version, variables=args.variables,
+                   minimum_longitude=w, maximum_longitude=e, minimum_latitude=s, maximum_latitude=n,
+                   start_datetime=f"{start}T00:00:00", end_datetime=f"{end}T23:59:59",
+                   coordinates_selection_method="inside", netcdf_compression_level=args.compression)
+        ok = False
+        for attempt in range(1, args.retries + 1):
+            temp = output / f".{target.stem}.part.nc"
+            try:
+                if not args.dry_run:
+                    print(f"{prefix}: 下载 {target.name}（第 {attempt}/{args.retries} 次）", flush=True)
+                resp = (cm.subset(**req, dry_run=True, disable_progress_bar=True) if args.dry_run else
+                        cm.subset(**req, output_directory=str(output), output_filename=temp.name, overwrite=True, disable_progress_bar=hide_bar))
+                st = str(getattr(resp.status, "value", resp.status))
+                if st not in (("000", "001") if args.dry_run else ("000",)):
+                    raise RuntimeError(f"CMEMS 返回状态 {st}: {getattr(resp, 'message', '')}")
+                if args.dry_run:
+                    print(f"{prefix}: 估算文件 {fmt_mb(getattr(resp, 'file_size', None))}, 传输 {fmt_mb(getattr(resp, 'data_transfer_size', None))}", flush=True)
                 else:
-                    report(f"{label}: existing file retained: {problem}; use --overwrite")
-                    failures += 1
-                bar.update()
-                if failures and args.stop_on_error:
-                    break
-                continue
-
-            temp = output / f".{target.stem}.partial.nc"
-            succeeded = False
-            for attempt in range(1, args.retries + 1):
-                try:
-                    if args.dry_run:
-                        estimate = cm.subset(
-                            **request(args, job), dry_run=True,
-                            netcdf_compression_level=args.compression,
-                            disable_progress_bar=True)
-                        check_status(estimate, dry_run=True)
-                        file_size = response_size(estimate, "file_size")
-                        transfer_size = response_size(estimate, "data_transfer_size")
-                        report(f"{label}: file ~{format_bytes(file_size)}, transfer ~{format_bytes(transfer_size)}")
-                        estimates_complete &= file_size is not None and transfer_size is not None
-                        total_file += file_size or 0
-                        total_transfer += transfer_size or 0
-                        succeeded = True
-                        break
-                    report(f"{label}: download, attempt {attempt}/{args.retries}")
-                    response = cm.subset(
-                        **request(args, job), output_directory=str(output),
-                        output_filename=temp.name, overwrite=True,
-                        netcdf_compression_level=args.compression,
-                        disable_progress_bar=not visible)
-                    check_status(response)
-                    problem = verify(temp, args, job, metadata)
-                    if problem:
-                        raise DownloadError(problem)
-                    with netCDF4.Dataset(temp, "a") as data:
-                        data.setncattr(REQUEST_ATTR, identity)
+                    if not temp.exists() or temp.stat().st_size == 0:
+                        raise RuntimeError(f"临时文件缺失或为空: {temp.name}")
                     temp.replace(target)
-                    report(f"{label}: saved {target.name} ({format_bytes(target.stat().st_size)})")
-                    succeeded = True
-                    break
-                except Exception as exc:
-                    detail = str(exc) if isinstance(exc, DownloadError) else (
-                        f"{type(exc).__name__}; check login, network, and disk")
-                    report(f"{label}: attempt failed: {detail}")
-                    if attempt < args.retries:
-                        time.sleep(min(2 ** attempt, 30))
-            done += int(succeeded)
-            failures += int(not succeeded)
-            bar.update()
-            if not succeeded and args.stop_on_error:
+                    print(f"{prefix}: 完成 {target.name} ({target.stat().st_size / 1048576:.2f} MiB)", flush=True)
+                ok = True
                 break
-    finally:
-        bar.close()
+            except Exception as exc:
+                print(f"{prefix}: 第 {attempt}/{args.retries} 次失败: {mask_error(exc)}", file=sys.stderr, flush=True)
+                if attempt < args.retries:
+                    time.sleep(min(2 ** attempt, 30))
+            finally:
+                if not args.dry_run and temp.exists():
+                    temp.unlink(missing_ok=True)
+        done += int(ok)
+        failed += int(not ok)
+        if not ok and args.stop_on_error:
+            break
+    print(f"汇总: {'计划' if args.dry_run else '完成'} {done} | 跳过 {skipped} | 失败 {failed}")
+    return 1 if failed else 0
 
-    if args.dry_run:
-        if estimates_complete:
-            print(f"Estimated totals: file {format_bytes(total_file)}, "
-                  f"transfer {format_bytes(total_transfer)}")
-        else:
-            print("Estimated totals unavailable in this Toolbox version")
-    print(f"{'Planned' if args.dry_run else 'Done'}: {done}; "
-          f"skipped: {skipped}; failed: {failures}")
-    return 1 if failures else 0
 
-
-def main() -> int:
-    p = parser()
-    args = p.parse_args()
-    validate_args(p, args)
+def main(argv: list[str] | None = None) -> int:
+    p = build_parser()
+    args = p.parse_args(argv)
+    if args.start_date > args.end_date:
+        p.error("--start-date 不能晚于 --end-date")
+    if args.start_date < PRODUCT_START:
+        p.error(f"该产品始于 {PRODUCT_START}")
+    w, e, s, n = args.bbox
+    if not all(math.isfinite(v) for v in args.bbox) or not (-180 <= w < e <= 360 and -90 <= s < n <= 90):
+        p.error("bbox 要求 -180 <= W < E <= 360 且 -90 <= S < N <= 90")
+    if args.retries < 1:
+        p.error("--retries 必须 >= 1")
     try:
         return run(args)
     except KeyboardInterrupt:
-        print("\nInterrupted. Completed files are kept; rerun to continue.", file=sys.stderr)
+        print("\n已中断。已完成文件已保留，重跑将自动跳过。", file=sys.stderr)
         return 130
-    except DownloadError as exc:
-        print(f"Invalid request: {exc}", file=sys.stderr)
-        return 1
     except Exception as exc:
-        print(f"Failed ({type(exc).__name__}). Check dependencies, network, and "
-              "`copernicusmarine login`.", file=sys.stderr)
+        print(f"运行失败: {mask_error(exc)}", file=sys.stderr)
         return 1
 
 

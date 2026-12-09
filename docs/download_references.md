@@ -1,52 +1,86 @@
-# 数据下载：开源代码对照
+# 数据下载参考与官方替代工具
 
-下面列出实际查看过的源码及其适用范围。开源示例中的接口、数据版本和时间范围也可能过时，应以提供方当前文档和一个小样本为准。
+本文整理本仓库 15 个脚本对应的官方工具、生态替代方案与选型依据。接口版本和目录结构可能随数据中心演进，实际使用前请结合官方文档并用小样本验证。
 
-## GLORYS、DUACS、CMEMS 盐度和 OSTIA
+## CMEMS 产品（GLORYS、GLORYS Static、DUACS、CMEMS L3 SLA、CMEMS SSS/SSD、OSTIA REP）
 
-- [Marine Toolbox 的 subset 源码](https://github.com/mercator-ocean/copernicus-marine-toolbox/blob/main/copernicusmarine/python_interface/subset.py)：现有官方接口，处理裁剪、认证、传输及 NetCDF 输出。
-- [ROMS-Tools 的 GLORYS 下载 notebook](https://github.com/CWorthy-ocean/roms-tools/blob/main/docs/datasets.ipynb)：直接调用 `copernicusmarine.subset` 下载温盐、流速和海面高度，区域边界可由模型网格计算。
-- [NOAA-GFDL 的 GLORYS 下载脚本](https://github.com/NOAA-GFDL/CEFI-regional-MOM6/blob/main/tools/initial/get_glorys_data.sh)：按日循环调用 Toolbox。可以参考参数组织，但其中登录、命令拼接和旧参数不适合照搬到 Windows。
+对应脚本：[download_glorys.py](../download_glorys.py)、[download_glorys_static.py](../download_glorys_static.py)、[download_duacs.py](../download_duacs.py)、[download_cmems_sla_l3.py](../download_cmems_sla_l3.py)、[download_cmems_sss.py](../download_cmems_sss.py)、[download_ostia_rep.py](../download_ostia_rep.py)。
 
-我们的下载底层已与这些项目一致。比较值得简化的是外层流程：通常按月请求并保留文件即可；只有需要单个年文件时才执行年度合并。下载边界用于覆盖模型插值范围时，需要留出余量；`inside` 和 `outside` 应按用途选择，不能直接照抄其他模型的设置。
+- [Copernicus Marine Toolbox](https://github.com/mercator-ocean/copernicus-marine-toolbox)：CMEMS 官方 Python/CLI 接口（已全面取代旧 `motuclient`）。
+  - 自 `copernicusmarine>=2.3.0` 起，格点数据集已提供 `subset_split_on()` 支持按时间维度自动分片。
+  - 自 `copernicusmarine>=2.4.0` 起，稀疏/沿轨类数据也新增了 `subset()` 与 `read_dataframe()` 支持。
+- [ROMS-Tools GLORYS 示例](https://github.com/CWorthy-ocean/roms-tools/blob/main/docs/datasets.ipynb) 与 [NOAA-GFDL CEFI-regional-MOM6](https://github.com/NOAA-GFDL/CEFI-regional-MOM6/blob/main/tools/initial/get_glorys_data.sh)：常见区域海洋模式调用 Toolbox 准备初始/边界场的写法。
 
-DUACS、CMEMS 盐度和 OSTIA 可以继续各留一个短脚本，保留产品的变量、日期和网格检查。重复出现几段月份循环或参数解析，并不值得单独建立下载框架。注意本机 Toolbox 2.4.1 没有新文档中提到的 `split-on` 功能，不能仅根据最新版示例删除现有分块逻辑。
+**仓库取舍**：
+- 格点脚本（GLORYS、GLORYS Static、DUACS、CMEMS SSS/SSD、OSTIA REP）直接调用 `copernicusmarine.subset()` 并保留显式按月/按年循环，便于固定文件命名、单文件断点跳过和统一退出码；静态网格（`bathy`/`coords`/`mdt`）单独拆分为 `download_glorys_static.py`，避免与逐日下载耦合。
+- `download_cmems_sla_l3.py` 面向 `SEALEVEL_GLO_PHY_L3_MY_008_062` 的多星多年批量归档，采用 `copernicusmarine.get()` 拉取全球 1 Hz 日文件后本地过滤并压缩为 `Parquet`（zstd），重跑校验与下游表格分析开销低；若仅做小范围交互式探索，可直接试用 Toolbox 2.4+ 的 `read_dataframe()`。
 
-## Argo
+## NASA PO.DAAC 产品（MUR SST、ACSPO L3S、REMSS MW L3U）
 
-- [argopy 的 GDAC fetcher 源码](https://github.com/euroargodev/argopy/blob/master/argopy/data_fetchers/gdac_data.py)：从索引查询文件，并行读取后合并为 xarray 数据。区域请求较大时会转而读取整浮标多剖面文件，再筛选区域。
-- [NOAA-PMEL OneArgoPy](https://github.com/NOAA-PMEL/OneArgoPy/blob/main/OneArgo.py)：下载索引和浮标文件，检查 NetCDF 能否打开，并用索引 `date_update` 与文件内 `DATE_UPDATE` 判断是否更新。
-- [argoFloats 的 getProfiles](https://github.com/ArgoCanada/argoFloats/blob/main/R/get.R) 和 [下载函数](https://github.com/ArgoCanada/argoFloats/blob/main/R/download.R)：先筛选索引，再并行下载原始文件；支持根据索引更新时间刷新文件。
+对应脚本：[download_mur_sst.py](../download_mur_sst.py)、[download_acspo_l3s.py](../download_acspo_l3s.py)、[download_remss_mw_sst.py](../download_remss_mw_sst.py)。
 
-现有“下载压缩索引 → 筛选 → 保存原始剖面”的结构适合本项目，无需换成分析库。脚本已借鉴文件可读性和更新时间检查：重跑会按索引 `date_update` 判断同名文件是否应更新。若以后需要调整值选择、逐层 QC 或合并分析，再使用 argopy。
+- [earthaccess](https://earthaccess.readthedocs.io/)：NASA 官方认证与云端/HTTPS 数据检索库，支持 CMR 查询、流式读取和 AWS S3 同区访问。
+- [harmony-py](https://github.com/nasa/harmony-py)：NASA Harmony 服务端裁剪/重投影异步作业客户端，适合不想自行维护 OPeNDAP 网格索引的场景。
+- [podaac-data-subscriber](https://github.com/podaac/data-subscriber)：PO.DAAC 官方命令行批量同步工具，支持按时间/空间发现原件及配合 Harmony 的 `--subset` 裁剪（注意 `--bounds` 仅筛选相交原件，需显式 `--subset` 才裁剪）。
+- 云端镜像：MUR v4.1 在 AWS Open Data 提供 Zarr 镜像，分析侧可直接按块切片读取。
 
-## MUR SST
+**仓库取舍**：
+- `download_mur_sst.py` 与 `download_acspo_l3s.py` 通过 CMR 查询每日 granule 并以 OPeNDAP (DAP4) 服务端裁剪直接落盘 `.nc4`，仅传输目标区域子集且无需管理 Harmony 异步作业队列。
+- `download_remss_mw_sst.py` 对应的 `AMSR2-REMSS-L3U-v8.2` / `GMI-REMSS-L3U-v8.2a` 单日文件较小，直接走 CMR + 并发 HTTPS 下载后本地裁剪为压缩 NetCDF4；也可直接从 [REMSS 官网](https://www.remss.com/) 或 `earthaccess` 获取原件。
 
-- [PO.DAAC downloader 源码](https://github.com/podaac/data-subscriber/blob/main/subscriber/podaac_data_downloader.py)：用 CMR 发现源文件，对原始文件检查提供方校验和，支持 `--subset`。
-- [Harmony 裁剪源码](https://github.com/podaac/data-subscriber/blob/main/subscriber/subsetting.py)：检查产品是否支持裁剪，记录并恢复已有 Harmony 任务。
-- [MUR 产品入口](https://podaac.jpl.nasa.gov/dataset/MUR-JPL-L4-GLOB-v4.1) 与 [NASA Harmony 示例](https://nasa-openscapes.github.io/earthdata-cloud-cookbook/how-tos/subset.html)。
+## RSS CCMP V3.1 海表风场
 
-现有 OPeNDAP 区域裁剪可以继续使用。Harmony 更适合不想维护网格索引和服务端查询语法时采用，但多一套作业与认证处理，暂不强制迁移。PO.DAAC 工具的 `--bounds` 首先用于查找相交原件；需要裁剪文件内容应显式使用 `--subset`，并核对集合支持情况，避免下载全球原件。原始文件校验和也不能直接用于裁剪产物。
+对应脚本：[download_ccmp.py](../download_ccmp.py)。
 
-## ESA CCI SSS
+- [RSS CCMP 产品页](https://www.remss.com/measurements/ccmp/) 与 [公开目录](https://data.remss.com/ccmp/v03.1/)（DOI: [10.5067/CCMP-6HW10M-L4V31](https://doi.org/10.5067/CCMP-6HW10M-L4V31)）。
+- **PO.DAAC 镜像**：CCMP V3.1 同时托管在 NASA PO.DAAC（需 Earthdata 账号），可用 `earthaccess` 或 `podaac-data-subscriber` 获取。
+- [datamatch `ccmp.R`](https://github.com/chross22/datamatch/blob/master/R/ccmp.R)：同为下载 RSS 全球日文件后本地裁剪并清理原件的实现参考。
 
-- [ESA 盐度示例](https://esa-cci.github.io/cci-notebook-viewers/external-notebooks/esa-cci/cci-notebooks/notebooks/sss-cci/)：用 ESA Climate Toolbox 选择变量、时间和区域。示例使用较旧的 15 天盐度产品，并非本仓库 v5.5 七天产品。
-- [ESA Climate Toolbox](https://github.com/esa-cci/esa-climate-toolbox)：完整的数据访问与分析工具，短示例依赖其数据存储实现。
-- [简短的 OPeNDAP 提取代码](https://github.com/spiccolroaz/CCI_extractor/blob/main/Extract_CCI_data.py)：基于 xarray 的区域 hyperslab 写法。该脚本面向湖泊数据，可以借鉴请求方式，不能直接替代盐度脚本。
+**仓库取舍**：RSS 公开 HTTPS 无需账号、不提供服务端区域裁剪，脚本并发拉取全球日文件后即时裁剪并可选计算 UTC 四时次等权日均（注意分量均值的模不等于标量风速均值）。
 
-现有代码中最难维护的是手动解码 DAP2 响应。以后简化时，优先尝试 xarray 直接打开受约束的 OPeNDAP URL；确认 v5.5 的八个变量、整数缺测值和质量标识都能正确读取后再替换。当前保留可工作的专门处理，比引入整套 ESA 分析工具更合适。
+## ESA CCI SSS v5.5
 
-## CCMP
+对应脚本：[download_cci_sss.py](../download_cci_sss.py)。
 
-- [RSS 产品说明与读取示例入口](https://remss.com/measurements/ccmp/)。
-- [datamatch 的 CCMP 源码](https://github.com/chross22/datamatch/blob/master/R/ccmp.R)：构造每日 RSS URL，下载全球文件，裁剪后清理原件。
+- [CEDA THREDDS v5.5 目录](https://data.cci.ceda.ac.uk/thredds/catalog/esacci/sea_surface_salinity/data/v05.5/GLOBALv5.5/7days/catalog.html) 与 [ESA CCI Open Data Portal](https://climate.esa.int/)。
+- [ESA Climate Toolbox](https://github.com/esa-cci/esa-climate-toolbox)：ESA 官方分析与访问套件，适合多产品联合分析，但依赖较重。
 
-这与我们采用的传输方式相同，RSS HTTPS 文件入口不提供区域裁剪。可以参考按请求缓存区域结果和及时清理原件。该第三方代码及其注释也有与 RSS 当前目录不一致的产品描述，不能直接用作科学定义。原始四时次是 00/06/12/18 UTC 分析值；日均是另外的计算，分量均值的模也不是风速均值。
+**仓库取舍**：脚本已移除早期的 `pydap` 及其私有 DAP2 解码逻辑，改用原生 `xarray.open_dataset(..., engine="netcdf4")` 直接访问 CEDA THREDDS `dodsC` 执行服务端区域切片，完整保留 v5.5 的 8 个变量及整数默认缺测值。如需全球整文件，可直接访问 CEDA `fileServer`。
 
-## ERA5 与 SCSORA
+## ERA5 单层再分析
 
-ERA5 参考 [CDS API](https://cds.climate.copernicus.eu/how-to-api) 和 [atlite 的 ERA5 源码](https://github.com/PyPSA/atlite/blob/master/atlite/datasets/era5.py)。本项目已经合并为一个入口，详见 [ERA5 用法](era5.md)。
+对应脚本：[download_era5.py](../download_era5.py)。
 
-SCSORA 的针对性公开下载代码未找到足够可靠的替代。按 [发布论文的数据入口](https://essd.copernicus.org/articles/18/8471/2026/essd-18-8471-2026-assets.html) 下载年度原件即可。保留字节续传，今后若需持续跟踪源站替换，再给 `.part` 保存对应 ETag。
+- [CDS API v2 文档](https://cds.climate.copernicus.eu/how-to-api) 与 [earthkit-data](https://earthkit-data.readthedocs.io/)（ECMWF 官方统一数据访问与处理库）。
+- [ARCO-ERA5](https://github.com/google-research/arco-era5)：Google Cloud 托管的 Analysis-Ready Cloud-Optimized ERA5（Zarr 格式），按长时序/多变量大范围切片时远快于 CDS 排队。
+- [atlite ERA5 实现](https://github.com/PyPSA/atlite/blob/master/atlite/datasets/era5.py)：参考其按月分块和请求组织方式。
 
-网上常见的旧 `motuclient` GLORYS 脚本不是优先参考对象。本仓库已使用官方 Toolbox；精简应集中在实际使用的模式和重复流程，不必倒退到旧接口，也无需为了下载几个产品引入完整分析框架。
+**仓库取舍**：单脚本统一覆盖 `reanalysis-era5-single-levels`（逐小时）与 `derived-era5-single-levels-daily-statistics`（官方逐日统计），仅依赖 `cdsapi`。
+
+## Argo 剖面观测
+
+对应脚本：[download_argo.py](../download_argo.py)。
+
+- [argopy](https://argopy.readthedocs.io/)：Argo 官方推荐 Python 库，支持直接按经纬度与时间框从 ERDDAP、GDAC 或 AWS S3 公开镜像（`s3://argo-gdac-sandbox/pub`）加载整理后的 `xarray.Dataset`。
+- [NOAA-PMEL OneArgoPy](https://github.com/NOAA-PMEL/OneArgoPy) 与 [argoFloats](https://github.com/ArgoCanada/argoFloats)：面向索引筛选与剖面管理的成熟生态工具。
+
+**仓库取舍**：本地需要留存原始 GDAC 单剖面 NetCDF 时，本脚本（仅依赖 `requests` 与 `tqdm`）按压缩全局索引筛选并并发下载最轻量；若后续直接做 QC 筛选与区域合并分析，建议直接切换 `argopy`。
+
+## NOAA GDP 15 m 漂流浮标
+
+对应脚本：[download_gdp_drifters.py](../download_gdp_drifters.py)。
+
+- [NOAA AOML GDP ERDDAP](https://erddap.aoml.noaa.gov/gdp/erddap/index.html)：官方公开 TableDAP 服务，提供 `drifter_hourly_qc`（1h）与 `drifter_6hour_qc`（6h）。
+- [clouddrift](https://clouddrift.org/)：与 NOAA AOML 合作的拉格朗日观测生态库，适合按完整浮标轨迹批量加载与计算。
+- [erddapy](https://ioos.github.io/erddapy/)：通用 ERDDAP Python 客户端，适合需要动态拼接多数据集查询或复用统一 ERDDAP 会话的场景。
+
+**仓库取舍**：脚本直接查询 AOML ERDDAP 元数据自动在 `hourly` 与 `6hour` 表间路由，完成单位统一、越界清洗与水帆状态筛选后按年输出 `Parquet`。
+
+## SCSORA 南海逐日再分析
+
+对应脚本：[download_scsora.py](../download_scsora.py)。
+
+- 数据论文（ESSD 2026）：[10.5194/essd-18-8471-2026](https://doi.org/10.5194/essd-18-8471-2026)（[资产入口](https://essd.copernicus.org/articles/18/8471/2026/essd-18-8471-2026-assets.html)）。
+- ScienceDB 官方归档：[10.12378/geodb.2026.2.005.V1](https://doi.org/10.12378/geodb.2026.2.005.V1)；直连目录：<https://www.hellosea.org.cn/SCSORA/>。
+
+**仓库取舍**：源站仅提供年度整文件（约 172 GiB/年），无服务端裁剪接口。脚本封装了 `HEAD` 体积预检、HTTP `Range` + `ETag` 断点续传与字节数校验；单年快速拉取也可用 `curl -C - -O` 或 `aria2c -c -x 4 -s 4` 替代。

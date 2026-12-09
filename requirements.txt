@@ -1,17 +1,14 @@
-# 依赖后面注明哪个脚本需要，方便删脚本时对照清理
+# 每项依赖注明对应脚本及用途，便于按需精简
 
-tqdm>=4.66               # 所有脚本：进度条
+requests>=2.31           # scsora / argo / gdp_drifters / mur_sst / acspo_l3s / remss_mw_sst / ccmp / cci_sss：HTTP 目录查询与下载
+tqdm>=4.66               # scsora / argo / gdp_drifters / mur_sst / acspo_l3s / remss_mw_sst / ccmp / cci_sss / cmems_sla_l3：进度条
+h5py>=3.10               # mur_sst / acspo_l3s：NetCDF4/HDF5 区域子集完整性校验
 
-h5py>=3.10               # download_mur_sst.py：校验下载的文件是否被截断，必需
+copernicusmarine>=2.4.1  # glorys / glorys_static / duacs / cmems_sss / ostia_rep / cmems_sla_l3：CMEMS Toolbox 下载与裁剪
+xarray>=2024.10          # remss_mw_sst / ccmp / cci_sss / cmems_sla_l3：NetCDF 读取、区域裁剪与写出
+netCDF4>=1.6             # remss_mw_sst / ccmp / cci_sss（xarray engine="netcdf4" 读写与 OPeNDAP）；cmems_sla_l3 可选底层引擎
+numpy>=1.26              # acspo_l3s / ccmp / cmems_sla_l3（直接导入），以及 remss_mw_sst / cci_sss 运行时依赖
 
-copernicusmarine>=2.4.1  # GLORYS / DUACS / CMEMS SSS / OSTIA REP: CMEMS toolbox
-netCDF4>=1.6            # DUACS / CMEMS SSS / OSTIA REP / CCI SSS / CCMP / ERA5: validation/provenance
-numpy>=1.26            # DUACS / CMEMS SSS / OSTIA REP / CCI SSS / CCMP / ERA5: coordinate/time validation
-xarray>=2024.10          # Argo 可读性检查；GLORYS / DUACS / SSS / OSTIA / CCMP / ERA5 NetCDF 处理
-dask[array]>=2024.10     # ERA5：分块处理 NetCDF；也用于 Toolbox 和 GLORYS 月文件读取示例
-
-requests>=2.31          # CCI SSS / CCMP / ERA5 / ACSPO / REMSS MW / GDP: HTTP catalogues and downloads
-pydap>=3.5             # download_cci_sss.py: CEDA server-side regional DAP requests
-cdsapi>=0.7.7           # download_era5.py：CDS 下载，需要 CDS 凭据
-pandas>=2.1             # download_cmems_sla_l3.py / download_gdp_drifters.py：表格整理与输出
-pyarrow>=15.0           # download_cmems_sla_l3.py / download_gdp_drifters.py：Parquet 读写
+pandas>=2.1              # cmems_sla_l3 / gdp_drifters：表格清洗、合并与导出
+pyarrow>=15.0            # cmems_sla_l3 / gdp_drifters：Parquet（zstd）读写引擎
+cdsapi>=0.7.7            # era5：Copernicus CDS API v2 下载
