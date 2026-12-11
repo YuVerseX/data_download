@@ -100,7 +100,7 @@ $env:NO_PROXY = '*'
 | `download_duacs.py` | 串行（按年文件） | 服务端按 bbox/变量裁剪 | 校验非空文件跳过 |
 | `download_cmems_sla_l3.py` | 串行（按卫星×年份） | **先下全球 1 Hz 日文件**至临时目录，裁剪合并为 Parquet 后清理 | 校验已有 Parquet 核心列非空可读后跳过 |
 | `download_cmems_sss.py` | 串行（按年文件） | 服务端按 bbox/变量裁剪 | 校验非空文件跳过；`auto` 自动从 MY 回退 NRT |
-| `download_armor3d.py` | 串行（按月/年文件） | 服务端按 bbox/变量/深度裁剪 | 校验非空文件跳过；`auto` 自动识别 MY 截止日并路由 NRT |
+| `download_armor3d.py` | 串行（按 MY/NRT 整段或年/月） | 服务端按 bbox/变量/深度裁剪（长时段自动选 `arco-time-series` 降流量） | 校验非空文件跳过；`auto` 自动识别 MY 截止日并拆分 MY/NRT |
 | `download_ostia_rep.py` | 串行（按月/年文件） | 服务端按 bbox/变量裁剪 | 校验非空文件跳过 |
 | `download_mur_sst.py` | `-j/--jobs`（1–8，默认 4） | OPeNDAP 服务端裁剪 | `h5py` 校验结构后跳过；401/403 立即中止 |
 | `download_acspo_l3s.py` | `-j/--jobs`（1–8，默认 4） | OPeNDAP 服务端裁剪 | `h5py` 校验结构后跳过；401/403 立即中止 |

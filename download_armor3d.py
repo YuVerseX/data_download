@@ -42,7 +42,11 @@ def fmt_mb(val: float | None) -> str:
     return "未知" if val is None or not math.isfinite(float(val)) else f"{float(val):.2f} MB"
 
 
-def split_jobs(start: date, end: date, chunk: str) -> list[tuple[date, date]]:
+def split_jobs(start: date, end: date, chunk: str, *, my_end: date | None = None) -> list[tuple[date, date]]:
+    if chunk == "stream":
+        if my_end is not None and start <= my_end < end:
+            return [(start, my_end), (my_end + timedelta(days=1), end)]
+        return [(start, end)]
     jobs: list[tuple[date, date]] = []
     cur = start
     while cur <= end:
@@ -51,8 +55,12 @@ def split_jobs(start: date, end: date, chunk: str) -> list[tuple[date, date]]:
         else:
             last_day = calendar.monthrange(cur.year, cur.month)[1]
             bound = min(end, date(cur.year, cur.month, last_day))
-        jobs.append((cur, bound))
-        cur = bound + timedelta(days=1)
+        if my_end is not None and cur <= my_end < bound:
+            jobs.append((cur, my_end))
+            cur = my_end + timedelta(days=1)
+        else:
+            jobs.append((cur, bound))
+            cur = bound + timedelta(days=1)
     return jobs
 
 
@@ -108,7 +116,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--start-date", required=True, type=parse_date, metavar="YYYY-MM-DD", help="起始日期（含）")
     p.add_argument("--end-date", required=True, type=parse_date, metavar="YYYY-MM-DD", help="结束日期（含）")
-    p.add_argument("--chunk", choices=("monthly", "yearly"), default="monthly", help="分片方式，默认 monthly")
+    p.add_argument(
+        "--chunk",
+        choices=("stream", "yearly", "monthly"),
+        default="stream",
+        help="分片方式：stream 按 MY/NRT 整段切分（跨多月流量最省，默认），或 yearly / monthly",
+    )
     p.add_argument(
         "-o", "--output", "--output-dir", dest="output", type=Path, default=Path("data/armor3d"), help="输出目录，默认 data/armor3d"
     )
@@ -122,6 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-Z", "--max-depth", type=float, default=None, help="最大深度（m），默认不限")
     p.add_argument("--frequency", choices=("daily", "monthly"), default="daily", help="时间频率，默认 daily")
     p.add_argument("--source", choices=("auto", "my", "nrt"), default="auto", help="数据流：auto 优先 MY，超出覆盖自动回退 NRT")
+    p.add_argument(
+        "--service",
+        choices=("auto", "arco-time-series", "arco-geo-series"),
+        default="auto",
+        help="服务端切片接口：auto 在跨度>=90天选 arco-time-series（大幅降流量），否则由 Toolbox 自动选择",
+    )
     p.add_argument("--dataset-version", default=None, help="可选：固定数据集版本（需配合 --source my 或 nrt）")
     p.add_argument("--compression", type=int, choices=range(10), default=1, metavar="0-9", help="压缩级别，默认 1")
     p.add_argument("--retries", type=int, default=3, help="单文件最大尝试次数，默认 3")
@@ -162,9 +181,16 @@ def _my_last_date(cm, frequency: str) -> date | None:
 def fetch_source(cm, args, output: Path, start: date, end: date, source: str, prefix: str, hide_bar: bool) -> str:
     w, e, s, n = args.bbox
     target = output / _filename(source, args.frequency, start, end)
+    span_days = (end - start).days + 1
+    svc: str | None = (
+        ("arco-time-series" if (args.frequency == "daily" and span_days >= 90) else None)
+        if args.service == "auto"
+        else args.service
+    )
     req = dict(
         dataset_id=DATASETS[(args.frequency, source)],
         dataset_version=args.dataset_version,
+        service=svc,
         variables=list(dict.fromkeys(args.variables)),
         minimum_longitude=w,
         maximum_longitude=e,
@@ -235,17 +261,17 @@ def run(args) -> int:
 
     logging.getLogger("copernicusmarine").setLevel(logging.WARNING)
     output = args.output.expanduser().resolve()
-    jobs = split_jobs(args.start_date, args.end_date, args.chunk)
+    my_end = _my_last_date(cm, args.frequency) if args.source == "auto" else None
+    jobs = split_jobs(args.start_date, args.end_date, args.chunk, my_end=my_end)
     w, e, s, n = args.bbox
     depth_desc = f"{args.min_depth if args.min_depth is not None else 'min'}..{args.max_depth if args.max_depth is not None else 'max'} m"
     print(
         f"频率: {args.frequency} | 来源: {args.source} | 分片: {args.chunk} ({len(jobs)} 个) | "
-        f"区域: {w} {e} {s} {n} | 深度: {depth_desc} | 输出: {output}",
+        f"接口: {args.service} | 区域: {w} {e} {s} {n} | 深度: {depth_desc} | 输出: {output}",
         flush=True,
     )
-    my_end = _my_last_date(cm, args.frequency) if args.source == "auto" else None
     if my_end is not None:
-        print(f"已识别 MY 覆盖截止日: {my_end}（超过该日期的分片将自动路由至 NRT）", flush=True)
+        print(f"已识别 MY 覆盖截止日: {my_end}（跨截止日区间已自动拆为 MY 与 NRT 分片）", flush=True)
 
     if not args.dry_run:
         output.mkdir(parents=True, exist_ok=True)
