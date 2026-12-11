@@ -1,10 +1,10 @@
 # 数据下载参考与官方替代工具
 
-本文整理本仓库 15 个脚本对应的官方工具、生态替代方案与选型依据。接口版本和目录结构可能随数据中心演进，实际使用前请结合官方文档并用小样本验证。
+本文整理本仓库 16 个脚本对应的官方工具、生态替代方案与选型依据。接口版本和目录结构可能随数据中心演进，实际使用前请结合官方文档并用小样本验证。
 
-## CMEMS 产品（GLORYS、GLORYS Static、DUACS、CMEMS L3 SLA、CMEMS SSS/SSD、OSTIA REP）
+## CMEMS 产品（GLORYS、GLORYS Static、DUACS、CMEMS L3 SLA、CMEMS SSS/SSD、ARMOR3D、OSTIA REP）
 
-对应脚本：[download_glorys.py](../download_glorys.py)、[download_glorys_static.py](../download_glorys_static.py)、[download_duacs.py](../download_duacs.py)、[download_cmems_sla_l3.py](../download_cmems_sla_l3.py)、[download_cmems_sss.py](../download_cmems_sss.py)、[download_ostia_rep.py](../download_ostia_rep.py)。
+对应脚本：[download_glorys.py](../download_glorys.py)、[download_glorys_static.py](../download_glorys_static.py)、[download_duacs.py](../download_duacs.py)、[download_cmems_sla_l3.py](../download_cmems_sla_l3.py)、[download_cmems_sss.py](../download_cmems_sss.py)、[download_armor3d.py](../download_armor3d.py)、[download_ostia_rep.py](../download_ostia_rep.py)。
 
 - [Copernicus Marine Toolbox](https://github.com/mercator-ocean/copernicus-marine-toolbox)：CMEMS 官方 Python/CLI 接口（已全面取代旧 `motuclient`）。
   - 自 `copernicusmarine>=2.3.0` 起，格点数据集已提供 `subset_split_on()` 支持按时间维度自动分片。
@@ -12,7 +12,7 @@
 - [ROMS-Tools GLORYS 示例](https://github.com/CWorthy-ocean/roms-tools/blob/main/docs/datasets.ipynb) 与 [NOAA-GFDL CEFI-regional-MOM6](https://github.com/NOAA-GFDL/CEFI-regional-MOM6/blob/main/tools/initial/get_glorys_data.sh)：常见区域海洋模式调用 Toolbox 准备初始/边界场的写法。
 
 **仓库取舍**：
-- 格点脚本（GLORYS、GLORYS Static、DUACS、CMEMS SSS/SSD、OSTIA REP）直接调用 `copernicusmarine.subset()` 并保留显式按月/按年循环，便于固定文件命名、单文件断点跳过和统一退出码；静态网格（`bathy`/`coords`/`mdt`）单独拆分为 `download_glorys_static.py`，避免与逐日下载耦合。
+- 格点脚本（GLORYS、GLORYS Static、DUACS、CMEMS SSS/SSD、ARMOR3D、OSTIA REP）直接调用 `copernicusmarine.subset()` 并保留显式按月/按年循环，便于固定文件命名、单文件断点跳过和统一退出码；静态网格（`bathy`/`coords`/`mdt`）单独拆分为 `download_glorys_static.py`，避免与逐日下载耦合。
 - `download_cmems_sla_l3.py` 面向 `SEALEVEL_GLO_PHY_L3_MY_008_062` 的多星多年批量归档，采用 `copernicusmarine.get()` 拉取全球 1 Hz 日文件后本地过滤并压缩为 `Parquet`（zstd），重跑校验与下游表格分析开销低；若仅做小范围交互式探索，可直接试用 Toolbox 2.4+ 的 `read_dataframe()`。
 
 ## NASA PO.DAAC 产品（MUR SST、ACSPO L3S、REMSS MW L3U）

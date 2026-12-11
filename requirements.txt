@@ -4,7 +4,7 @@ requests>=2.31           # scsora / argo / gdp_drifters / mur_sst / acspo_l3s / 
 tqdm>=4.66               # scsora / argo / gdp_drifters / mur_sst / acspo_l3s / remss_mw_sst / ccmp / cci_sss / cmems_sla_l3：进度条
 h5py>=3.10               # mur_sst / acspo_l3s：NetCDF4/HDF5 区域子集完整性校验
 
-copernicusmarine>=2.4.1  # glorys / glorys_static / duacs / cmems_sss / ostia_rep / cmems_sla_l3：CMEMS Toolbox 下载与裁剪
+copernicusmarine>=2.4.1  # glorys / glorys_static / duacs / cmems_sss / armor3d / ostia_rep / cmems_sla_l3：CMEMS Toolbox 下载与裁剪
 xarray>=2024.10          # remss_mw_sst / ccmp / cci_sss / cmems_sla_l3：NetCDF 读取、区域裁剪与写出
 netCDF4>=1.6             # remss_mw_sst / ccmp / cci_sss（xarray engine="netcdf4" 读写与 OPeNDAP）；cmems_sla_l3 可选底层引擎
 numpy>=1.26              # acspo_l3s / remss_mw_sst / ccmp / cmems_sla_l3（直接导入），以及 cci_sss 运行时依赖

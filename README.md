@@ -11,6 +11,7 @@
 | DUACS L4 海平面与地转流 | [download_duacs.py](download_duacs.py) | [docs/duacs.md](docs/duacs.md) | CMEMS `008_047` · Toolbox 服务端裁剪 | `data/duacs` |
 | CMEMS L3 沿轨 1 Hz SLA | [download_cmems_sla_l3.py](download_cmems_sla_l3.py) | [docs/cmems_sla_l3.md](docs/cmems_sla_l3.md) | CMEMS `008_062` · Toolbox 下载全球日文件后本地裁剪为 Parquet | `data/cmems_sla_l3` |
 | CMEMS L4 盐度与密度 | [download_cmems_sss.py](download_cmems_sss.py) | [docs/cmems_sss.md](docs/cmems_sss.md) | CMEMS `015_013`（MY/NRT）· Toolbox 服务端裁剪 | `data/cmems_sss` |
+| CMEMS ARMOR3D 三维温盐流 | [download_armor3d.py](download_armor3d.py) | [docs/armor3d.md](docs/armor3d.md) | CMEMS `015_012`（MY/NRT）· Toolbox 服务端裁剪 | `data/armor3d` |
 | OSTIA REP L4 SST | [download_ostia_rep.py](download_ostia_rep.py) | [docs/ostia_rep.md](docs/ostia_rep.md) | CMEMS `010_011` · Toolbox 服务端裁剪 | `data/ostia_rep` |
 | GHRSST MUR L4 SST | [download_mur_sst.py](download_mur_sst.py) | [docs/mur_sst.md](docs/mur_sst.md) | NASA PO.DAAC v4.1 · CMR + OPeNDAP (DAP4) 服务端裁剪 | `data/mur_sst` |
 | NOAA ACSPO L3S SST | [download_acspo_l3s.py](download_acspo_l3s.py) | [docs/acspo_l3s.md](docs/acspo_l3s.md) | NASA PO.DAAC v2.81 · CMR + OPeNDAP (DAP4) 服务端裁剪 | `data/acspo_l3s` |
@@ -67,7 +68,7 @@ $env:NO_PROXY = '*'
 
 | 认证体系 | 适用脚本 | 配置方式 |
 | --- | --- | --- |
-| Copernicus Marine (CMEMS) | `download_glorys.py`、`download_glorys_static.py`、`download_duacs.py`、`download_cmems_sla_l3.py`、`download_cmems_sss.py`、`download_ostia_rep.py` | 注册 CMEMS 账号后执行 `copernicusmarine login` |
+| Copernicus Marine (CMEMS) | `download_glorys.py`、`download_glorys_static.py`、`download_duacs.py`、`download_cmems_sla_l3.py`、`download_cmems_sss.py`、`download_armor3d.py`、`download_ostia_rep.py` | 注册 CMEMS 账号后执行 `copernicusmarine login` |
 | NASA Earthdata | `download_mur_sst.py`、`download_acspo_l3s.py`、`download_remss_mw_sst.py` | 在 [Earthdata Login](https://urs.earthdata.nasa.gov) 生成 Bearer token，按优先级读取：`--token-file` > 环境变量 `EARTHDATA_TOKEN` > `~/.edl_token` |
 | Copernicus CDS (API v2) | `download_era5.py` | 注册 CDS 账号并在数据集页面接受条款，按 [CDS API 指南](https://cds.climate.copernicus.eu/how-to-api) 配置 `~/.cdsapirc`（v2 Personal Access Token，填写 `url` 与 `key`） |
 | 公开免认证 | `download_ccmp.py`、`download_cci_sss.py`、`download_argo.py`、`download_gdp_drifters.py`、`download_scsora.py` | 无需账号或凭据 |
@@ -79,7 +80,7 @@ $env:NO_PROXY = '*'
 | 脚本 | 联网状态 | `-n/--dry-run` 实际操作 |
 | --- | --- | --- |
 | `download_era5.py` | 离线 | 打印分月计划、未压缩体积估算与首个 CDS 请求体，不读取 `.cdsapirc`、不提交任务 |
-| `download_glorys.py`、`download_glorys_static.py`、`download_duacs.py`、`download_cmems_sss.py`、`download_ostia_rep.py` | 联网（需 CMEMS 登录） | 调用 Toolbox `subset(..., dry_run=True)` 查询远端元数据并估算下载体积 |
+| `download_glorys.py`、`download_glorys_static.py`、`download_duacs.py`、`download_cmems_sss.py`、`download_armor3d.py`、`download_ostia_rep.py` | 联网（需 CMEMS 登录） | 调用 Toolbox `subset(..., dry_run=True)` 查询远端元数据并估算下载体积 |
 | `download_cmems_sla_l3.py` | 联网（需 CMEMS 登录） | 调用 Toolbox `get(..., dry_run=True)` 列出匹配卫星的全球日文件数量与总大小 |
 | `download_mur_sst.py`、`download_acspo_l3s.py`、`download_remss_mw_sst.py` | 联网（公开 CMR，不验 token） | 查询 NASA CMR granule 清单并汇总待处理文件数 |
 | `download_ccmp.py` | 联网（公开） | 查询 RSS 月目录并统计可用天数与缺失日期 |
@@ -99,6 +100,7 @@ $env:NO_PROXY = '*'
 | `download_duacs.py` | 串行（按年文件） | 服务端按 bbox/变量裁剪 | 校验非空文件跳过 |
 | `download_cmems_sla_l3.py` | 串行（按卫星×年份） | **先下全球 1 Hz 日文件**至临时目录，裁剪合并为 Parquet 后清理 | 校验已有 Parquet 核心列非空可读后跳过 |
 | `download_cmems_sss.py` | 串行（按年文件） | 服务端按 bbox/变量裁剪 | 校验非空文件跳过；`auto` 自动从 MY 回退 NRT |
+| `download_armor3d.py` | 串行（按月/年文件） | 服务端按 bbox/变量/深度裁剪 | 校验非空文件跳过；`auto` 自动识别 MY 截止日并路由 NRT |
 | `download_ostia_rep.py` | 串行（按月/年文件） | 服务端按 bbox/变量裁剪 | 校验非空文件跳过 |
 | `download_mur_sst.py` | `-j/--jobs`（1–8，默认 4） | OPeNDAP 服务端裁剪 | `h5py` 校验结构后跳过；401/403 立即中止 |
 | `download_acspo_l3s.py` | `-j/--jobs`（1–8，默认 4） | OPeNDAP 服务端裁剪 | `h5py` 校验结构后跳过；401/403 立即中止 |
